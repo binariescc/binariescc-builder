@@ -1,0 +1,6 @@
+out/
+tmp/
+*.tar.gz
+*.pkg.tar.zst
+*.AppImage
+.DS_Store

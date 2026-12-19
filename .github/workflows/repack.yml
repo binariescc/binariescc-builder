@@ -1,0 +1,266 @@
+name: Repack & Publish Linux Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: 'Build job UUID from binaries.cc D1'
+        required: true
+        type: string
+      slug:
+        description: 'Package slug (lowercase alphanumeric and hyphens)'
+        required: true
+        type: string
+      name:
+        description: 'Display name'
+        required: true
+        type: string
+      version:
+        description: 'Package version (e.g. 1.1.3)'
+        required: true
+        type: string
+      category:
+        description: 'Catalog section category'
+        required: true
+        type: choice
+        options:
+          - apps
+          - games
+          - dev
+          - cli
+      short_label:
+        description: 'Short Russian label for catalog card'
+        required: true
+        type: string
+      tagline:
+        description: 'One-line technical tagline (English)'
+        required: true
+        type: string
+      description:
+        description: 'Package description (English)'
+        required: true
+        type: string
+      license:
+        description: 'SPDX license identifier'
+        required: true
+        default: 'MIT'
+        type: string
+      arch:
+        description: 'Target architecture (x86_64 or aarch64)'
+        required: true
+        default: 'x86_64'
+        type: string
+      libc:
+        description: 'Runtime type (static, musl, glibc, appimage)'
+        required: true
+        default: 'glibc'
+        type: choice
+        options:
+          - glibc
+          - musl
+          - static
+          - appimage
+      source_type:
+        description: 'Source transport (gdrive staging buffer or direct https url)'
+        required: true
+        type: choice
+        options:
+          - gdrive
+          - url
+      source_ref:
+        description: 'Google Drive fileId (if gdrive) or direct HTTPS URL (if url)'
+        required: true
+        type: string
+      bin_path:
+        description: 'Optional relative path to main ELF binary inside archive'
+        required: false
+        default: ''
+        type: string
+      deps_json:
+        description: 'Optional JSON array or {"arch":[...]} extra dependencies'
+        required: false
+        default: ''
+        type: string
+      icon_url:
+        description: 'Optional icon path or HTTPS URL'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  repack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      JOB_ID: ${{ inputs.job_id }}
+      SLUG: ${{ inputs.slug }}
+      NAME: ${{ inputs.name }}
+      VERSION: ${{ inputs.version }}
+      CATEGORY: ${{ inputs.category }}
+      SHORT_LABEL: ${{ inputs.short_label }}
+      TAGLINE: ${{ inputs.tagline }}
+      DESCRIPTION: ${{ inputs.description }}
+      LICENSE: ${{ inputs.license }}
+      ARCH: ${{ inputs.arch }}
+      LIBC: ${{ inputs.libc }}
+      SOURCE_TYPE: ${{ inputs.source_type }}
+      SOURCE_REF: ${{ inputs.source_ref }}
+      BIN_PATH: ${{ inputs.bin_path }}
+      DEPS_JSON: ${{ inputs.deps_json }}
+      ICON_URL: ${{ inputs.icon_url }}
+      GH_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      TMPDIR: ${{ runner.temp }}
+      OUT_DIR: ${{ runner.temp }}/binariescc-out
+
+    steps:
+      - name: Checkout builder scripts
+        uses: actions/checkout@v4
+
+      - name: Notify webhook (running)
+        if: ${{ secrets.WEBHOOK_URL != '' && secrets.WEBHOOK_SECRET != '' }}
+        continue-on-error: true
+        env:
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          BUILD_STATUS: running
+        run: node scripts/notify-webhook.mjs
+
+      - name: Free runner disk space (for packages up to 4 GB)
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h / "$RUNNER_TEMP"
+
+      - name: Install nFPM and packaging utilities
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq binutils zstd xz-utils jq file unzip curl tar
+          NFPM_VERSION="2.41.2"
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin nfpm
+          nfpm --version
+
+      - name: Download source artifact
+        id: download
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+        run: |
+          set -euo pipefail
+          SRC_DIR="${RUNNER_TEMP}/binariescc-src"
+          mkdir -p "$SRC_DIR" "$OUT_DIR"
+
+          if [[ "$SOURCE_TYPE" == "gdrive" ]]; then
+            if [[ ! "$SOURCE_REF" =~ ^[a-zA-Z0-9_-]{8,128}$ ]]; then
+              echo "ERROR: Invalid Google Drive file ID format" >&2
+              exit 1
+            fi
+            TOKEN_JSON="$(curl -fsS -X POST https://oauth2.googleapis.com/token \
+              -d "client_id=${GOOGLE_CLIENT_ID}" \
+              -d "client_secret=${GOOGLE_CLIENT_SECRET}" \
+              -d "refresh_token=${GOOGLE_REFRESH_TOKEN}" \
+              -d "grant_type=refresh_token")"
+            GD_TOKEN="$(jq -r '.access_token // empty' <<<"$TOKEN_JSON")"
+            if [[ -z "$GD_TOKEN" ]]; then
+              echo "ERROR: Failed to obtain Google Drive access token" >&2
+              exit 1
+            fi
+            echo "::add-mask::$GD_TOKEN"
+
+            META_JSON="$(curl -fsS -H "Authorization: Bearer ${GD_TOKEN}" \
+              "https://www.googleapis.com/drive/v3/files/${SOURCE_REF}?fields=name,size")"
+            ORIG_NAME="$(jq -r '.name // "source.tar.gz"' <<<"$META_JSON" | tr '/' '_' | tr -d '\r\n')"
+            SRC_FILE="${SRC_DIR}/${ORIG_NAME}"
+            echo "Downloading staged Drive file '${ORIG_NAME}'..."
+            curl -fsSL --retry 3 --retry-delay 3 \
+              -H "Authorization: Bearer ${GD_TOKEN}" \
+              "https://www.googleapis.com/drive/v3/files/${SOURCE_REF}?alt=media" \
+              -o "$SRC_FILE"
+          elif [[ "$SOURCE_TYPE" == "url" ]]; then
+            if [[ "$SOURCE_REF" != https://* ]]; then
+              echo "ERROR: Direct source_ref must be an https:// URL" >&2
+              exit 1
+            fi
+            URL_BASE="$(basename "${SOURCE_REF%%\?*}")"
+            [[ -z "$URL_BASE" || "$URL_BASE" == "/" ]] && URL_BASE="${SLUG}.tar.gz"
+            SRC_FILE="${SRC_DIR}/${URL_BASE}"
+            echo "Downloading from URL into '${URL_BASE}'..."
+            curl -fsSL --retry 3 --retry-delay 3 "$SOURCE_REF" -o "$SRC_FILE"
+          else
+            echo "ERROR: Unknown source_type '$SOURCE_TYPE'" >&2
+            exit 1
+          fi
+
+          ls -lh "$SRC_FILE"
+          echo "source_file=${SRC_FILE}" >> "$GITHUB_OUTPUT"
+
+      - name: Repack into .tar.gz and .pkg.tar.zst (nFPM)
+        id: repack
+        env:
+          SOURCE_FILE: ${{ steps.download.outputs.source_file }}
+        run: bash scripts/repack.sh
+
+      - name: Upload tarball & arch artifacts to VK Docs
+        id: upload
+        env:
+          VK_TOKEN: ${{ secrets.VK_TOKEN }}
+          VK_GROUP_ID: ${{ secrets.VK_GROUP_ID }}
+          ARTIFACTS_JSON: ${{ runner.temp }}/binariescc-out/artifacts.json
+          UPLOADED_JSON: ${{ runner.temp }}/binariescc-out/uploaded.json
+        run: node scripts/upload-vk.mjs
+
+      - name: Cleanup temporary file from Google Drive
+        if: always() && inputs.source_type == 'gdrive'
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$SOURCE_REF" =~ ^[a-zA-Z0-9_-]{8,128}$ ]]; then
+            exit 0
+          fi
+          TOKEN_JSON="$(curl -fsS -X POST https://oauth2.googleapis.com/token \
+            -d "client_id=${GOOGLE_CLIENT_ID}" \
+            -d "client_secret=${GOOGLE_CLIENT_SECRET}" \
+            -d "refresh_token=${GOOGLE_REFRESH_TOKEN}" \
+            -d "grant_type=refresh_token")"
+          GD_TOKEN="$(jq -r '.access_token // empty' <<<"$TOKEN_JSON")"
+          if [[ -z "$GD_TOKEN" ]]; then
+            echo "WARNING: Could not refresh Google token for cleanup" >&2
+            exit 0
+          fi
+          echo "::add-mask::$GD_TOKEN"
+          HTTP_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE \
+            -H "Authorization: Bearer ${GD_TOKEN}" \
+            "https://www.googleapis.com/drive/v3/files/${SOURCE_REF}")"
+          echo "Google Drive cleanup finished (HTTP ${HTTP_CODE})"
+
+      - name: Notify binaries.cc webhook (success / failed)
+        if: always()
+        env:
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          UPLOADED_JSON: ${{ runner.temp }}/binariescc-out/uploaded.json
+          DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
+          REPACK_OUTCOME: ${{ steps.repack.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ "$UPLOAD_OUTCOME" == "success" ]]; then
+            export BUILD_STATUS="success"
+            export ERROR_MESSAGE=""
+          else
+            export BUILD_STATUS="failed"
+            if [[ "$DOWNLOAD_OUTCOME" != "success" ]]; then
+              export ERROR_MESSAGE="Source download failed (${DOWNLOAD_OUTCOME})"
+            elif [[ "$REPACK_OUTCOME" != "success" ]]; then
+              export ERROR_MESSAGE="Repack failed (${REPACK_OUTCOME})"
+            else
+              export ERROR_MESSAGE="VK Docs upload failed (${UPLOAD_OUTCOME})"
+            fi
+          fi
+          node scripts/notify-webhook.mjs

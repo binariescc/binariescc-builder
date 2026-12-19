@@ -1,0 +1,428 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Repacks a Linux AppImage, tarball (.tar.gz/.tar.xz/.tar.zst/.tbz/.zip), or raw ELF
+# into two clean native VK-Docs-compatible artifacts:
+#   1. tarball (.tar.gz)
+#   2. arch    (.pkg.tar.zst via nFPM)
+#
+# Required env vars:
+#   SLUG, NAME, VERSION, ARCH, LICENSE, DESCRIPTION, SOURCE_FILE, OUT_DIR
+# Optional env vars:
+#   BIN_PATH, DEPS_JSON, HOMEPAGE
+
+: "${SLUG:?SLUG is required}"
+: "${NAME:?NAME is required}"
+: "${VERSION:?VERSION is required}"
+: "${ARCH:=x86_64}"
+: "${LICENSE:=MIT}"
+: "${DESCRIPTION:=${NAME} for Linux}"
+: "${SOURCE_FILE:?SOURCE_FILE is required}"
+: "${OUT_DIR:?OUT_DIR is required}"
+: "${BIN_PATH:=}"
+: "${DEPS_JSON:=}"
+: "${HOMEPAGE:=https://binaries.cc}"
+
+if [[ ! "$SLUG" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]]; then
+  echo "ERROR: Invalid SLUG '$SLUG'" >&2
+  exit 1
+fi
+
+if [[ ! -f "$SOURCE_FILE" ]]; then
+  echo "ERROR: SOURCE_FILE not found: $SOURCE_FILE" >&2
+  exit 1
+fi
+
+WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/binariescc-repack.XXXXXX")"
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+STAGE_DIR="$WORK_DIR/stage"
+EXTRACT_DIR="$WORK_DIR/extract"
+mkdir -p "$STAGE_DIR" "$EXTRACT_DIR" "$OUT_DIR"
+
+# Normalize architecture label for nFPM
+case "$ARCH" in
+  x86_64|amd64) NFPM_ARCH="amd64"; PKG_ARCH="x86_64" ;;
+  aarch64|arm64) NFPM_ARCH="arm64"; PKG_ARCH="aarch64" ;;
+  *) echo "ERROR: Unsupported ARCH '$ARCH'" >&2; exit 1 ;;
+esac
+
+# Normalize version for Arch Linux pkgver (strip leading v, replace hyphens/spaces)
+CLEAN_VER="${VERSION#v}"
+ARCH_PKGVER="${CLEAN_VER//-/.}"
+ARCH_PKGVER="${ARCH_PKGVER// /.}"
+
+SOURCE_BASENAME="$(basename "$SOURCE_FILE")"
+SOURCE_LOWER="$(printf '%s' "$SOURCE_BASENAME" | tr '[:upper:]' '[:lower:]')"
+
+IS_APPIMAGE=0
+if [[ "$SOURCE_LOWER" == *.appimage ]]; then
+  IS_APPIMAGE=1
+fi
+
+# ---------------------------------------------------------------------------
+# Map common ELF SONAMEs to Arch Linux (and deb/rpm) package names
+# ---------------------------------------------------------------------------
+declare -A LIB_TO_ARCH=(
+  ["libc.so.6"]="glibc"
+  ["libm.so.6"]="glibc"
+  ["libpthread.so.0"]="glibc"
+  ["libdl.so.2"]="glibc"
+  ["librt.so.1"]="glibc"
+  ["libstdc++.so.6"]="gcc-libs"
+  ["libgcc_s.so.1"]="gcc-libs"
+  ["libz.so.1"]="zlib"
+  ["libzstd.so.1"]="zstd"
+  ["libbz2.so.1.0"]="bzip2"
+  ["liblzma.so.5"]="xz"
+  ["libssl.so.3"]="openssl"
+  ["libcrypto.so.3"]="openssl"
+  ["libcurl.so.4"]="curl"
+  ["libsqlite3.so.0"]="sqlite"
+  ["libexpat.so.1"]="expat"
+  ["libffi.so.8"]="libffi"
+  ["libdbus-1.so.3"]="dbus"
+  ["libudev.so.1"]="systemd-libs"
+  ["libglib-2.0.so.0"]="glib2"
+  ["libgobject-2.0.so.0"]="glib2"
+  ["libgio-2.0.so.0"]="glib2"
+  ["libgtk-3.so.0"]="gtk3"
+  ["libgtk-4.so.1"]="gtk4"
+  ["libadwaita-1.so.0"]="libadwaita"
+  ["libfontconfig.so.1"]="fontconfig"
+  ["libfreetype.so.6"]="freetype2"
+  ["libharfbuzz.so.0"]="harfbuzz"
+  ["libpng16.so.16"]="libpng"
+  ["libjpeg.so.8"]="libjpeg-turbo"
+  ["libwebp.so.7"]="libwebp"
+  ["libX11.so.6"]="libx11"
+  ["libxcb.so.1"]="libxcb"
+  ["libxkbcommon.so.0"]="libxkbcommon"
+  ["libwayland-client.so.0"]="wayland"
+  ["libdrm.so.2"]="libdrm"
+  ["libgbm.so.1"]="mesa"
+  ["libGL.so.1"]="libglvnd"
+  ["libEGL.so.1"]="libglvnd"
+  ["libvulkan.so.1"]="vulkan-icd-loader"
+  ["libasound.so.2"]="alsa-lib"
+  ["libpulse.so.0"]="libpulse"
+  ["libpipewire-0.3.so.0"]="libpipewire"
+  ["libSDL2-2.0.so.0"]="sdl2"
+)
+
+detect_arch_deps() {
+  local elf_path="$1"
+  local bundle_root="$2"
+  local -A bundled_libs=()
+  local -A resolved_deps=()
+
+  # Collect all shared objects shipped inside the archive itself so we don't double-require them
+  if [[ -n "$bundle_root" && -d "$bundle_root" ]]; then
+    while IFS= read -r -d '' so_file; do
+      bundled_libs["$(basename "$so_file")"]=1
+    done < <(find "$bundle_root" -type f -name '*.so*' -print0 2>/dev/null || true)
+  fi
+
+  if command -v readelf >/dev/null 2>&1; then
+    while IFS= read -r needed; do
+      [[ -z "$needed" ]] && continue
+      [[ -n "${bundled_libs[$needed]:-}" ]] && continue
+      local pkg="${LIB_TO_ARCH[$needed]:-}"
+      if [[ -n "$pkg" ]]; then
+        resolved_deps["$pkg"]=1
+      fi
+    done < <(
+      LC_ALL=C readelf -d "$elf_path" 2>/dev/null \
+        | sed -n 's/.*(NEEDED).*Shared library: \[\([^]]*\)\].*/\1/p'
+    )
+  fi
+
+  # Merge optional DEPS_JSON (supports {"arch": [...]} or plain ["pkg1", "pkg2"])
+  if [[ -n "$DEPS_JSON" ]]; then
+    while IFS= read -r extra_dep; do
+      [[ -n "$extra_dep" ]] && resolved_deps["$extra_dep"]=1
+    done < <(
+      jq -r '
+        if type == "array" then .[]
+        elif type == "object" and (.arch | type == "array") then .arch[]
+        else empty
+        end
+      ' <<<"$DEPS_JSON" 2>/dev/null || true
+    )
+  fi
+
+  printf '%s\n' "${!resolved_deps[@]}" | sed '/^$/d' | sort -u
+}
+
+is_elf_file() {
+  local target="$1"
+  [[ -f "$target" ]] || return 1
+  local magic
+  magic="$(od -An -tx1 -N4 "$target" 2>/dev/null | tr -d ' \n')"
+  [[ "$magic" == "7f454c46" ]]
+}
+
+# Build nfpm contents array entries as JSON objects for clean YAML emission
+CONTENTS_JSON="[]"
+append_content() {
+  local obj="$1"
+  CONTENTS_JSON="$(jq --argjson item "$obj" '. + [$item]' <<<"$CONTENTS_JSON")"
+}
+
+ARCH_DEPS=()
+TARBALL_OUT="$OUT_DIR/${SLUG}-${CLEAN_VER}-${PKG_ARCH}.tar.gz"
+ARCH_OUT="$OUT_DIR/${SLUG}-${ARCH_PKGVER}-1-${PKG_ARCH}.pkg.tar.zst"
+
+# ---------------------------------------------------------------------------
+# Branch 1: AppImage -> --appimage-extract into /opt/binariescc/<slug>/ (0 deps, no FUSE)
+# ---------------------------------------------------------------------------
+if [[ "$IS_APPIMAGE" -eq 1 ]]; then
+  echo "Detected AppImage: extracting squashfs-root (no FUSE required)..."
+  cp "$SOURCE_FILE" "$EXTRACT_DIR/input.AppImage"
+  chmod +x "$EXTRACT_DIR/input.AppImage"
+  (
+    cd "$EXTRACT_DIR"
+    ./input.AppImage --appimage-extract >/dev/null
+  )
+
+  if [[ ! -d "$EXTRACT_DIR/squashfs-root" ]]; then
+    echo "ERROR: AppImage extraction did not produce squashfs-root" >&2
+    exit 1
+  fi
+
+  OPT_STAGE="$STAGE_DIR/opt-payload"
+  mv "$EXTRACT_DIR/squashfs-root" "$OPT_STAGE"
+  chmod +x "$OPT_STAGE/AppRun" 2>/dev/null || true
+
+  append_content "$(jq -n --arg src "$OPT_STAGE/" --arg dst "/opt/binariescc/$SLUG/" \
+    '{src: $src, dst: $dst, type: "tree"}')"
+  append_content "$(jq -n --arg src "/opt/binariescc/$SLUG/AppRun" --arg dst "/usr/bin/$SLUG" \
+    '{src: $src, dst: $dst, type: "symlink"}')"
+
+  # Extract and patch .desktop file if present
+  DESKTOP_SRC="$(find "$OPT_STAGE" -maxdepth 2 -name '*.desktop' -type f | head -n 1 || true)"
+  if [[ -n "$DESKTOP_SRC" ]]; then
+    DESKTOP_OUT="$STAGE_DIR/${SLUG}.desktop"
+    sed -E \
+      -e "s|^Exec=.*|Exec=/usr/bin/${SLUG} %U|" \
+      -e "s|^Icon=.*|Icon=${SLUG}|" \
+      "$DESKTOP_SRC" > "$DESKTOP_OUT"
+    append_content "$(jq -n --arg src "$DESKTOP_OUT" --arg dst "/usr/share/applications/${SLUG}.desktop" \
+      '{src: $src, dst: $dst}')"
+  fi
+
+  # Extract best icon (SVG or largest PNG) if present
+  ICON_SVG="$(find "$OPT_STAGE" -maxdepth 3 -name '*.svg' -type f | head -n 1 || true)"
+  ICON_PNG="$(find "$OPT_STAGE" -maxdepth 3 -name '*.png' -type f -printf '%s %p\n' 2>/dev/null | sort -rn | head -n 1 | awk '{print $2}' || true)"
+  if [[ -n "$ICON_SVG" ]]; then
+    append_content "$(jq -n --arg src "$ICON_SVG" --arg dst "/usr/share/icons/hicolor/scalable/apps/${SLUG}.svg" \
+      '{src: $src, dst: $dst}')"
+  elif [[ -n "$ICON_PNG" ]]; then
+    append_content "$(jq -n --arg src "$ICON_PNG" --arg dst "/usr/share/icons/hicolor/256x256/apps/${SLUG}.png" \
+      '{src: $src, dst: $dst}')"
+  fi
+
+  # Package standalone portable tarball from extracted AppImage payload
+  echo "Building portable tarball: $(basename "$TARBALL_OUT")"
+  tar -czf "$TARBALL_OUT" -C "$OPT_STAGE" .
+
+  # AppImage bundles its runtime libraries -> 0 mandatory deps (only optional DEPS_JSON overrides)
+  if [[ -n "$DEPS_JSON" ]]; then
+    mapfile -t ARCH_DEPS < <(
+      jq -r 'if type == "array" then .[] elif (.arch | type == "array") then .arch[] else empty end' <<<"$DEPS_JSON" 2>/dev/null | sort -u
+    )
+  fi
+else
+  # ---------------------------------------------------------------------------
+  # Branch 2: Archive (.tar.gz/.tar.xz/.tar.zst/.tbz/.zip) or raw ELF binary
+  # ---------------------------------------------------------------------------
+  case "$SOURCE_LOWER" in
+    *.tar.gz|*.tgz)
+      tar -xzf "$SOURCE_FILE" -C "$EXTRACT_DIR"
+      cp "$SOURCE_FILE" "$TARBALL_OUT"
+      ;;
+    *.tar.xz|*.txz)
+      tar -xJf "$SOURCE_FILE" -C "$EXTRACT_DIR"
+      ;;
+    *.tar.zst|*.tzst)
+      tar --zstd -xf "$SOURCE_FILE" -C "$EXTRACT_DIR"
+      ;;
+    *.tar.bz2|*.tbz|*.tbz2)
+      tar -xjf "$SOURCE_FILE" -C "$EXTRACT_DIR"
+      ;;
+    *.zip)
+      unzip -q "$SOURCE_FILE" -d "$EXTRACT_DIR"
+      ;;
+    *)
+      if is_elf_file "$SOURCE_FILE"; then
+        cp "$SOURCE_FILE" "$EXTRACT_DIR/$SLUG"
+        chmod +x "$EXTRACT_DIR/$SLUG"
+      else
+        echo "ERROR: Unsupported archive/file format: $SOURCE_BASENAME" >&2
+        exit 1
+      fi
+      ;;
+  esac
+
+  # Unwrap single top-level directory if present
+  PAYLOAD_ROOT="$EXTRACT_DIR"
+  TOP_ENTRIES=()
+  while IFS= read -r -d '' entry; do
+    TOP_ENTRIES+=("$entry")
+  done < <(find "$EXTRACT_DIR" -mindepth 1 -maxdepth 1 -print0)
+
+  if [[ "${#TOP_ENTRIES[@]}" -eq 1 && -d "${TOP_ENTRIES[0]}" ]]; then
+    PAYLOAD_ROOT="${TOP_ENTRIES[0]}"
+  fi
+
+  # Produce normalized .tar.gz if source wasn't already .tar.gz
+  if [[ ! -f "$TARBALL_OUT" ]]; then
+    echo "Normalizing tarball to .tar.gz: $(basename "$TARBALL_OUT")"
+    tar -czf "$TARBALL_OUT" -C "$PAYLOAD_ROOT" .
+  fi
+
+  # Locate main ELF executable
+  MAIN_BIN=""
+  if [[ -n "$BIN_PATH" ]]; then
+    if [[ -f "$PAYLOAD_ROOT/$BIN_PATH" ]]; then
+      MAIN_BIN="$PAYLOAD_ROOT/$BIN_PATH"
+    elif [[ -f "$EXTRACT_DIR/$BIN_PATH" ]]; then
+      MAIN_BIN="$EXTRACT_DIR/$BIN_PATH"
+    else
+      echo "ERROR: Specified BIN_PATH '$BIN_PATH' not found inside archive" >&2
+      exit 1
+    fi
+  else
+    # 1) Exact basename match with SLUG (executable ELF)
+    while IFS= read -r -d '' cand; do
+      if is_elf_file "$cand" && [[ "$(basename "$cand")" == "$SLUG" ]]; then
+        MAIN_BIN="$cand"
+        break
+      fi
+    done < <(find "$PAYLOAD_ROOT" -type f -print0)
+
+    # 2) Fallback: first executable ELF (prefer bin/ directory, shortest path)
+    if [[ -z "$MAIN_BIN" ]]; then
+      while IFS= read -r cand; do
+        if is_elf_file "$cand" && [[ "$cand" != *.so && "$cand" != *.so.* ]]; then
+          MAIN_BIN="$cand"
+          break
+        fi
+      done < <(
+        find "$PAYLOAD_ROOT" -type f -perm /111 2>/dev/null \
+          | awk '{ print length($0), $0 }' | sort -n | cut -d' ' -f2-
+      )
+    fi
+
+    # 3) Final fallback: any non-.so ELF file
+    if [[ -z "$MAIN_BIN" ]]; then
+      while IFS= read -r cand; do
+        if is_elf_file "$cand" && [[ "$cand" != *.so && "$cand" != *.so.* ]]; then
+          MAIN_BIN="$cand"
+          break
+        fi
+      done < <(find "$PAYLOAD_ROOT" -type f 2>/dev/null | awk '{ print length($0), $0 }' | sort -n | cut -d' ' -f2-)
+    fi
+  fi
+
+  if [[ -z "$MAIN_BIN" ]]; then
+    echo "ERROR: Could not locate an ELF executable inside $SOURCE_BASENAME (set bin_path manually)" >&2
+    exit 1
+  fi
+
+  chmod +x "$MAIN_BIN"
+  REL_BIN="${MAIN_BIN#"$PAYLOAD_ROOT"/}"
+  echo "Detected main ELF binary: $REL_BIN"
+
+  # Decide single binary (/usr/bin/<slug>) vs multi-file bundle (/opt/binariescc/<slug>/)
+  FILE_COUNT="$(find "$PAYLOAD_ROOT" -type f | wc -l | tr -d ' ')"
+  SO_COUNT="$(find "$PAYLOAD_ROOT" -type f -name '*.so*' | wc -l | tr -d ' ')"
+
+  if [[ "$FILE_COUNT" -le 3 && "$SO_COUNT" -eq 0 ]]; then
+    echo "Layout: single standalone binary -> /usr/bin/$SLUG"
+    append_content "$(jq -n --arg src "$MAIN_BIN" --arg dst "/usr/bin/$SLUG" \
+      '{src: $src, dst: $dst, file_info: {mode: 493}}')"
+    mapfile -t ARCH_DEPS < <(detect_arch_deps "$MAIN_BIN" "")
+  else
+    echo "Layout: multi-file bundle ($FILE_COUNT files) -> /opt/binariescc/$SLUG/ + symlink /usr/bin/$SLUG"
+    append_content "$(jq -n --arg src "$PAYLOAD_ROOT/" --arg dst "/opt/binariescc/$SLUG/" \
+      '{src: $src, dst: $dst, type: "tree"}')"
+    append_content "$(jq -n --arg src "/opt/binariescc/$SLUG/$REL_BIN" --arg dst "/usr/bin/$SLUG" \
+      '{src: $src, dst: $dst, type: "symlink"}')"
+    mapfile -t ARCH_DEPS < <(detect_arch_deps "$MAIN_BIN" "$PAYLOAD_ROOT")
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Generate nfpm.yaml safely via JSON (valid YAML 1.2) and build .pkg.tar.zst
+# ---------------------------------------------------------------------------
+NFPM_CONFIG="$WORK_DIR/nfpm.yaml"
+ARCH_DEPS_JSON="[]"
+if [[ "${#ARCH_DEPS[@]}" -gt 0 ]]; then
+  ARCH_DEPS_JSON="$(printf '%s\n' "${ARCH_DEPS[@]}" | jq -R . | jq -s .)"
+fi
+
+jq -n \
+  --arg name "$SLUG" \
+  --arg arch "$NFPM_ARCH" \
+  --arg version "$ARCH_PKGVER" \
+  --arg license "$LICENSE" \
+  --arg description "$DESCRIPTION" \
+  --arg homepage "$HOMEPAGE" \
+  --argjson contents "$CONTENTS_JSON" \
+  --argjson deps "$ARCH_DEPS_JSON" \
+  '{
+    name: $name,
+    arch: $arch,
+    platform: "linux",
+    version: $version,
+    release: "1",
+    maintainer: "binaries.cc <maintainers@binaries.cc>",
+    description: $description,
+    vendor: "binaries.cc",
+    homepage: $homepage,
+    license: $license,
+    depends: $deps,
+    contents: $contents
+  }' > "$NFPM_CONFIG"
+
+echo "Generated nFPM config (depends: ${ARCH_DEPS[*]:-none})"
+nfpm package --config "$NFPM_CONFIG" --packager archlinux --target "$ARCH_OUT"
+
+# ---------------------------------------------------------------------------
+# Compute exact sizes & SHA-256 checksums for tarball + arch artifacts
+# ---------------------------------------------------------------------------
+TARBALL_SIZE="$(stat -c %s "$TARBALL_OUT")"
+TARBALL_SHA="$(sha256sum "$TARBALL_OUT" | awk '{print $1}')"
+ARCH_SIZE="$(stat -c %s "$ARCH_OUT")"
+ARCH_SHA="$(sha256sum "$ARCH_OUT" | awk '{print $1}')"
+
+jq -n \
+  --arg tb_file "$(basename "$TARBALL_OUT")" \
+  --arg tb_path "$TARBALL_OUT" \
+  --argjson tb_size "$TARBALL_SIZE" \
+  --arg tb_sha "$TARBALL_SHA" \
+  --arg arch_file "$(basename "$ARCH_OUT")" \
+  --arg arch_path "$ARCH_OUT" \
+  --argjson arch_size "$ARCH_SIZE" \
+  --arg arch_sha "$ARCH_SHA" \
+  '[
+    {
+      format: "tarball",
+      filename: $tb_file,
+      path: $tb_path,
+      size_bytes: $tb_size,
+      sha256: $tb_sha
+    },
+    {
+      format: "arch",
+      filename: $arch_file,
+      path: $arch_path,
+      size_bytes: $arch_size,
+      sha256: $arch_sha
+    }
+  ]' > "$OUT_DIR/artifacts.json"
+
+echo "Repack complete:"
+echo "  tarball: $(basename "$TARBALL_OUT") (${TARBALL_SIZE} bytes, sha256=${TARBALL_SHA:0:16}...)"
+echo "  arch:    $(basename "$ARCH_OUT") (${ARCH_SIZE} bytes, sha256=${ARCH_SHA:0:16}...)"
