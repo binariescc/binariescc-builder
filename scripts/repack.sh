@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Repacks a Linux AppImage, tarball (.tar.gz/.tar.xz/.tar.zst/.tbz/.zip), or raw ELF
 # into two clean native VK-Docs-compatible artifacts:
-#   1. tarball (.tar.gz)
+#   1. tarball (.tar.zst)
 #   2. arch    (.pkg.tar.zst via nFPM)
 #
 # Required env vars:
@@ -177,7 +177,7 @@ append_content() {
 }
 
 ARCH_DEPS=()
-TARBALL_OUT="$OUT_DIR/${SLUG}-${CLEAN_VER}-${PKG_ARCH}.tar.gz"
+TARBALL_OUT="$OUT_DIR/${SLUG}-${CLEAN_VER}-${PKG_ARCH}.tar.zst"
 ARCH_OUT="$OUT_DIR/${SLUG}-${ARCH_PKGVER}-${PKGREL}-${PKG_ARCH}.pkg.tar.zst"
 
 # ---------------------------------------------------------------------------
@@ -229,9 +229,9 @@ if [[ "$IS_APPIMAGE" -eq 1 ]]; then
       '{src: $src, dst: $dst}')"
   fi
 
-  # Package standalone portable tarball from extracted AppImage payload
+  # Package standalone portable tarball (.tar.zst) from extracted AppImage payload
   echo "Building portable tarball: $(basename "$TARBALL_OUT")"
-  tar -czf "$TARBALL_OUT" -C "$OPT_STAGE" .
+  tar -I 'zstd -T0 -6' -cf "$TARBALL_OUT" -C "$OPT_STAGE" .
 
   # AppImage bundles its runtime libraries -> 0 mandatory deps (only optional DEPS_JSON overrides)
   if [[ -n "$DEPS_JSON" ]]; then
@@ -246,13 +246,13 @@ else
   case "$SOURCE_LOWER" in
     *.tar.gz|*.tgz)
       tar -xzf "$SOURCE_FILE" -C "$EXTRACT_DIR"
-      cp "$SOURCE_FILE" "$TARBALL_OUT"
       ;;
     *.tar.xz|*.txz)
       tar -xJf "$SOURCE_FILE" -C "$EXTRACT_DIR"
       ;;
     *.tar.zst|*.tzst)
       tar --zstd -xf "$SOURCE_FILE" -C "$EXTRACT_DIR"
+      cp "$SOURCE_FILE" "$TARBALL_OUT"
       ;;
     *.tar.bz2|*.tbz|*.tbz2)
       tar -xjf "$SOURCE_FILE" -C "$EXTRACT_DIR"
@@ -282,10 +282,10 @@ else
     PAYLOAD_ROOT="${TOP_ENTRIES[0]}"
   fi
 
-  # Produce normalized .tar.gz if source wasn't already .tar.gz
+  # Produce normalized .tar.zst if source wasn't already .tar.zst
   if [[ ! -f "$TARBALL_OUT" ]]; then
-    echo "Normalizing tarball to .tar.gz: $(basename "$TARBALL_OUT")"
-    tar -czf "$TARBALL_OUT" -C "$PAYLOAD_ROOT" .
+    echo "Normalizing tarball to .tar.zst: $(basename "$TARBALL_OUT")"
+    tar -I 'zstd -T0 -6' -cf "$TARBALL_OUT" -C "$PAYLOAD_ROOT" .
   fi
 
   # Locate main ELF executable

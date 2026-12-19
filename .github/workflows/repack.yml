@@ -206,7 +206,7 @@ jobs:
           ls -lh "$SRC_FILE"
           echo "source_file=${SRC_FILE}" >> "$GITHUB_OUTPUT"
 
-      - name: Repack into .tar.gz and .pkg.tar.zst (nFPM + GPG)
+      - name: Repack into .tar.zst and .pkg.tar.zst (nFPM + GPG)
         id: repack
         env:
           SOURCE_FILE: ${{ steps.download.outputs.source_file }}
