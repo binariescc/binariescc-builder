@@ -112,19 +112,22 @@ jobs:
       DEPS_JSON: ${{ inputs.deps_json }}
       ICON_URL: ${{ inputs.icon_url }}
       GH_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      TMPDIR: ${{ runner.temp }}
-      OUT_DIR: ${{ runner.temp }}/binariescc-out
 
     steps:
       - name: Checkout builder scripts
         uses: actions/checkout@v4
 
+      - name: Configure temp and output directories
+        run: |
+          echo "TMPDIR=${RUNNER_TEMP}" >> "$GITHUB_ENV"
+          echo "OUT_DIR=${RUNNER_TEMP}/binariescc-out" >> "$GITHUB_ENV"
+
       - name: Notify webhook (running)
-        if: ${{ secrets.WEBHOOK_URL != '' && secrets.WEBHOOK_SECRET != '' }}
         continue-on-error: true
         env:
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          WEBHOOK_OPTIONAL: '1'
           BUILD_STATUS: running
         run: node scripts/notify-webhook.mjs
 

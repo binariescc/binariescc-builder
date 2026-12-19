@@ -15,7 +15,13 @@ const GH_RUN_URL = process.env.GH_RUN_URL?.trim() || null;
 const ERROR_MESSAGE = process.env.ERROR_MESSAGE?.trim() || null;
 const UPLOADED_JSON = process.env.UPLOADED_JSON || 'out/uploaded.json';
 
+const WEBHOOK_OPTIONAL = process.env.WEBHOOK_OPTIONAL === '1';
+
 if (!WEBHOOK_URL || !WEBHOOK_SECRET) {
+  if (WEBHOOK_OPTIONAL) {
+    console.log('Webhook secrets not configured — skipping optional notification');
+    process.exit(0);
+  }
   console.error('ERROR: WEBHOOK_URL and WEBHOOK_SECRET are required');
   process.exit(1);
 }
