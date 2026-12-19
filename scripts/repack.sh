@@ -428,10 +428,23 @@ PKG_DEPS_JSON="$(
 
 PKG_FILES_JSON="$(
   tar --zstd -tf "$ARCH_OUT" \
-    | grep -vE '^\.(PKGINFO|MTREE|BUILDINFO|INSTALL)$' \
-    | sed 's|^./||' \
-    | sed '/^$/d' \
-    | head -n 500 \
+    | awk '
+      {
+        sub(/^\.\//, "")
+        if ($0 == "" || $0 ~ /^\.(PKGINFO|MTREE|BUILDINFO|INSTALL)$/) next
+        if ($0 ~ /^usr\//) {
+          if (u < 200) usr[u++] = $0
+        } else {
+          if (o < 500) other[o++] = $0
+        }
+      }
+      END {
+        limit = 500
+        emitted = 0
+        for (i = 0; i < u && emitted < limit; i++) { print usr[i]; emitted++ }
+        for (i = 0; i < o && emitted < limit; i++) { print other[i]; emitted++ }
+      }
+    ' \
     | jq -R . | jq -s .
 )"
 
