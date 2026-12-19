@@ -24,8 +24,8 @@ const VK_API_VERSION = process.env.VK_API_VERSION?.trim() || '5.199';
 const ARTIFACTS_JSON = process.env.ARTIFACTS_JSON || 'out/artifacts.json';
 const UPLOADED_JSON = process.env.UPLOADED_JSON || 'out/uploaded.json';
 
-const MAX_UPLOAD_ATTEMPTS = 4;
-const RETRY_DELAYS_MS = [2_000, 5_000, 12_000];
+const MAX_UPLOAD_ATTEMPTS = 10;
+const RETRY_DELAYS_MS = [1_500, 2_000, 3_000, 4_000, 5_000, 6_000, 8_000, 10_000, 12_000];
 const UPLOAD_TIMEOUT_MS = 20 * 60 * 1000; // 20 min for large multi-GB archives
 const ALLOWED_VK_FORMATS = new Set(['tarball', 'arch']);
 
@@ -90,6 +90,9 @@ function streamMultipartUpload(uploadUrl, filePath, filename) {
         headers: {
           'Content-Type': `multipart/form-data; boundary=${boundary}`,
           'Content-Length': String(contentLength),
+          Accept: 'application/json',
+          Connection: 'close',
+          'User-Agent': 'binariescc-builder/1.0',
         },
         timeout: UPLOAD_TIMEOUT_MS,
       },
@@ -137,6 +140,7 @@ async function uploadArtifact(artifact) {
         throw new Error('docs.getUploadServer did not return upload_url');
       }
 
+      const shardHost = new URL(uploadUrl).hostname;
       const up = await streamMultipartUpload(uploadUrl, artifact.path, artifact.filename);
       if (up.status === 200 && up.json?.file) {
         const saved = await vkApi('docs.save', {
@@ -150,7 +154,7 @@ async function uploadArtifact(artifact) {
 
         const vkDoc = `doc${doc.owner_id}_${doc.id}`;
         console.log(
-          `Uploaded [${artifact.format}] ${artifact.filename} -> ${vkDoc} ` +
+          `Uploaded [${artifact.format}] ${artifact.filename} -> ${vkDoc} via ${shardHost} ` +
             `(${artifact.size_bytes} bytes, sha256=${artifact.sha256})`
         );
 
@@ -166,7 +170,7 @@ async function uploadArtifact(artifact) {
       const reason = up.json?.error || up.json?.error_descr || `HTTP ${up.status}`;
       lastError = new Error(`Shard upload rejected (${reason})`);
       console.warn(
-        `Attempt ${attempt}/${MAX_UPLOAD_ATTEMPTS} failed for ${artifact.filename}: ${reason}`
+        `Attempt ${attempt}/${MAX_UPLOAD_ATTEMPTS} failed for ${artifact.filename} (${shardHost}): ${reason}`
       );
     } catch (err) {
       lastError = err;
