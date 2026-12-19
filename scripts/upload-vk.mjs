@@ -160,9 +160,17 @@ async function uploadArtifact(artifact) {
 
         return {
           format: artifact.format,
+          arch: artifact.arch || 'x86_64',
           filename: artifact.filename,
+          pkgrel: artifact.pkgrel ?? 1,
           size_bytes: artifact.size_bytes,
+          installed_size: artifact.installed_size ?? 0,
+          build_date: artifact.build_date ?? 0,
+          packager: artifact.packager || 'binaries.cc <maintainers@binaries.cc>',
+          depends: Array.isArray(artifact.depends) ? artifact.depends : [],
+          files: Array.isArray(artifact.files) ? artifact.files : [],
           sha256: artifact.sha256,
+          pgp_sig_b64: artifact.pgp_sig_b64 ?? null,
           vk_doc: vkDoc,
         };
       }

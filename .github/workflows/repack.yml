@@ -19,6 +19,11 @@ on:
         description: 'Package version (e.g. 1.1.3)'
         required: true
         type: string
+      pkgrel:
+        description: 'Arch Linux package release number (auto-incremented on rebuilds)'
+        required: false
+        default: '1'
+        type: string
       category:
         description: 'Catalog section category'
         required: true
@@ -99,6 +104,7 @@ jobs:
       SLUG: ${{ inputs.slug }}
       NAME: ${{ inputs.name }}
       VERSION: ${{ inputs.version }}
+      PKGREL: ${{ inputs.pkgrel || '1' }}
       CATEGORY: ${{ inputs.category }}
       SHORT_LABEL: ${{ inputs.short_label }}
       TAGLINE: ${{ inputs.tagline }}
@@ -139,7 +145,7 @@ jobs:
       - name: Install nFPM and packaging utilities
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq binutils zstd xz-utils jq file unzip curl tar
+          sudo apt-get install -y -qq binutils zstd xz-utils jq file unzip curl tar gnupg
           NFPM_VERSION="2.41.2"
           curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
             | sudo tar -xz -C /usr/local/bin nfpm
@@ -200,10 +206,11 @@ jobs:
           ls -lh "$SRC_FILE"
           echo "source_file=${SRC_FILE}" >> "$GITHUB_OUTPUT"
 
-      - name: Repack into .tar.gz and .pkg.tar.zst (nFPM)
+      - name: Repack into .tar.gz and .pkg.tar.zst (nFPM + GPG)
         id: repack
         env:
           SOURCE_FILE: ${{ steps.download.outputs.source_file }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
         run: bash scripts/repack.sh
 
       - name: Upload tarball & arch artifacts to VK Docs

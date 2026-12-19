@@ -14,6 +14,7 @@ set -euo pipefail
 : "${SLUG:?SLUG is required}"
 : "${NAME:?NAME is required}"
 : "${VERSION:?VERSION is required}"
+: "${PKGREL:=1}"
 : "${ARCH:=x86_64}"
 : "${LICENSE:=MIT}"
 : "${DESCRIPTION:=${NAME} for Linux}"
@@ -22,6 +23,12 @@ set -euo pipefail
 : "${BIN_PATH:=}"
 : "${DEPS_JSON:=}"
 : "${HOMEPAGE:=https://binaries.cc}"
+: "${PACKAGER_ID:=binaries.cc <maintainers@binaries.cc>}"
+
+if [[ ! "$PKGREL" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: Invalid PKGREL '$PKGREL'" >&2
+  exit 1
+fi
 
 if [[ ! "$SLUG" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]]; then
   echo "ERROR: Invalid SLUG '$SLUG'" >&2
@@ -171,7 +178,7 @@ append_content() {
 
 ARCH_DEPS=()
 TARBALL_OUT="$OUT_DIR/${SLUG}-${CLEAN_VER}-${PKG_ARCH}.tar.gz"
-ARCH_OUT="$OUT_DIR/${SLUG}-${ARCH_PKGVER}-1-${PKG_ARCH}.pkg.tar.zst"
+ARCH_OUT="$OUT_DIR/${SLUG}-${ARCH_PKGVER}-${PKGREL}-${PKG_ARCH}.pkg.tar.zst"
 
 # ---------------------------------------------------------------------------
 # Branch 1: AppImage -> --appimage-extract into /opt/binariescc/<slug>/ (0 deps, no FUSE)
@@ -337,11 +344,16 @@ else
   # Decide single binary (/usr/bin/<slug>) vs multi-file bundle (/opt/binariescc/<slug>/)
   FILE_COUNT="$(find "$PAYLOAD_ROOT" -type f | wc -l | tr -d ' ')"
   SO_COUNT="$(find "$PAYLOAD_ROOT" -type f -name '*.so*' | wc -l | tr -d ' ')"
+  BIN_BASENAME="$(basename "$REL_BIN")"
 
   if [[ "$FILE_COUNT" -le 3 && "$SO_COUNT" -eq 0 ]]; then
     echo "Layout: single standalone binary -> /usr/bin/$SLUG"
     append_content "$(jq -n --arg src "$MAIN_BIN" --arg dst "/usr/bin/$SLUG" \
       '{src: $src, dst: $dst, file_info: {mode: 493}}')"
+    if [[ "$BIN_BASENAME" != "$SLUG" && "$BIN_BASENAME" =~ ^[a-zA-Z0-9._+-]+$ ]]; then
+      append_content "$(jq -n --arg src "/usr/bin/$SLUG" --arg dst "/usr/bin/$BIN_BASENAME" \
+        '{src: $src, dst: $dst, type: "symlink"}')"
+    fi
     mapfile -t ARCH_DEPS < <(detect_arch_deps "$MAIN_BIN" "")
   else
     echo "Layout: multi-file bundle ($FILE_COUNT files) -> /opt/binariescc/$SLUG/ + symlink /usr/bin/$SLUG"
@@ -349,6 +361,10 @@ else
       '{src: $src, dst: $dst, type: "tree"}')"
     append_content "$(jq -n --arg src "/opt/binariescc/$SLUG/$REL_BIN" --arg dst "/usr/bin/$SLUG" \
       '{src: $src, dst: $dst, type: "symlink"}')"
+    if [[ "$BIN_BASENAME" != "$SLUG" && "$BIN_BASENAME" =~ ^[a-zA-Z0-9._+-]+$ ]]; then
+      append_content "$(jq -n --arg src "/opt/binariescc/$SLUG/$REL_BIN" --arg dst "/usr/bin/$BIN_BASENAME" \
+        '{src: $src, dst: $dst, type: "symlink"}')"
+    fi
     mapfile -t ARCH_DEPS < <(detect_arch_deps "$MAIN_BIN" "$PAYLOAD_ROOT")
   fi
 fi
@@ -366,6 +382,8 @@ jq -n \
   --arg name "$SLUG" \
   --arg arch "$NFPM_ARCH" \
   --arg version "$ARCH_PKGVER" \
+  --arg release "$PKGREL" \
+  --arg packager "$PACKAGER_ID" \
   --arg license "$LICENSE" \
   --arg description "$DESCRIPTION" \
   --arg homepage "$HOMEPAGE" \
@@ -376,18 +394,65 @@ jq -n \
     arch: $arch,
     platform: "linux",
     version: $version,
-    release: "1",
-    maintainer: "binaries.cc <maintainers@binaries.cc>",
+    release: $release,
+    maintainer: $packager,
     description: $description,
     vendor: "binaries.cc",
     homepage: $homepage,
     license: $license,
     depends: $deps,
+    archlinux: {
+      packager: $packager
+    },
     contents: $contents
   }' > "$NFPM_CONFIG"
 
-echo "Generated nFPM config (depends: ${ARCH_DEPS[*]:-none})"
+echo "Generated nFPM config (pkgrel=${PKGREL}, depends: ${ARCH_DEPS[*]:-none})"
 nfpm package --config "$NFPM_CONFIG" --packager archlinux --target "$ARCH_OUT"
+
+# ---------------------------------------------------------------------------
+# Extract exact pacman repo metadata from generated .pkg.tar.zst (.PKGINFO + files)
+# ---------------------------------------------------------------------------
+PKGINFO_RAW="$(tar --zstd -xOf "$ARCH_OUT" .PKGINFO)"
+INSTALLED_SIZE="$(awk -F' = ' '$1 == "size" {print $2; exit}' <<<"$PKGINFO_RAW" | tr -dc '0-9')"
+BUILD_DATE="$(awk -F' = ' '$1 == "builddate" {print $2; exit}' <<<"$PKGINFO_RAW" | tr -dc '0-9')"
+PKG_PACKAGER="$(awk -F' = ' '$1 == "packager" {print $2; exit}' <<<"$PKGINFO_RAW")"
+: "${INSTALLED_SIZE:=0}"
+: "${BUILD_DATE:=$(date +%s)}"
+: "${PKG_PACKAGER:=$PACKAGER_ID}"
+
+PKG_DEPS_JSON="$(
+  awk -F' = ' '$1 == "depend" && $2 != "" {print $2}' <<<"$PKGINFO_RAW" \
+    | jq -R . | jq -s .
+)"
+
+PKG_FILES_JSON="$(
+  tar --zstd -tf "$ARCH_OUT" \
+    | grep -vE '^\.(PKGINFO|MTREE|BUILDINFO|INSTALL)$' \
+    | sed 's|^./||' \
+    | sed '/^$/d' \
+    | head -n 500 \
+    | jq -R . | jq -s .
+)"
+
+# ---------------------------------------------------------------------------
+# Create raw binary detached GPG signature for Arch pacman (%PGPSIG% + .sig)
+# ---------------------------------------------------------------------------
+PGP_SIG_B64=""
+if [[ -n "${GPG_PRIVATE_KEY:-}" ]]; then
+  GPG_HOME="$WORK_DIR/gnupg"
+  mkdir -p "$GPG_HOME"
+  chmod 700 "$GPG_HOME"
+  printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --homedir "$GPG_HOME" --batch --quiet --import
+  gpg --homedir "$GPG_HOME" --batch --yes --pinentry-mode loopback \
+    --detach-sign --output "${ARCH_OUT}.sig" "$ARCH_OUT"
+  gpg --homedir "$GPG_HOME" --batch --quiet --verify "${ARCH_OUT}.sig" "$ARCH_OUT"
+  PGP_SIG_B64="$(base64 -w0 "${ARCH_OUT}.sig")"
+  rm -rf "$GPG_HOME"
+  echo "Signed and verified Arch package with GPG (${#PGP_SIG_B64} base64 chars)"
+else
+  echo "WARNING: GPG_PRIVATE_KEY not set — Arch package will be unsigned" >&2
+fi
 
 # ---------------------------------------------------------------------------
 # Compute exact sizes & SHA-256 checksums for tarball + arch artifacts
@@ -398,6 +463,14 @@ ARCH_SIZE="$(stat -c %s "$ARCH_OUT")"
 ARCH_SHA="$(sha256sum "$ARCH_OUT" | awk '{print $1}')"
 
 jq -n \
+  --arg arch "$PKG_ARCH" \
+  --argjson pkgrel "$PKGREL" \
+  --arg packager "$PKG_PACKAGER" \
+  --argjson installed_size "$INSTALLED_SIZE" \
+  --argjson build_date "$BUILD_DATE" \
+  --argjson depends "$PKG_DEPS_JSON" \
+  --argjson files "$PKG_FILES_JSON" \
+  --arg pgp_sig_b64 "$PGP_SIG_B64" \
   --arg tb_file "$(basename "$TARBALL_OUT")" \
   --arg tb_path "$TARBALL_OUT" \
   --argjson tb_size "$TARBALL_SIZE" \
@@ -409,17 +482,33 @@ jq -n \
   '[
     {
       format: "tarball",
+      arch: $arch,
       filename: $tb_file,
+      pkgrel: $pkgrel,
       path: $tb_path,
       size_bytes: $tb_size,
-      sha256: $tb_sha
+      installed_size: 0,
+      build_date: $build_date,
+      packager: $packager,
+      depends: [],
+      files: [],
+      sha256: $tb_sha,
+      pgp_sig_b64: null
     },
     {
       format: "arch",
+      arch: $arch,
       filename: $arch_file,
+      pkgrel: $pkgrel,
       path: $arch_path,
       size_bytes: $arch_size,
-      sha256: $arch_sha
+      installed_size: $installed_size,
+      build_date: $build_date,
+      packager: $packager,
+      depends: $depends,
+      files: $files,
+      sha256: $arch_sha,
+      pgp_sig_b64: (if ($pgp_sig_b64 | length) > 0 then $pgp_sig_b64 else null end)
     }
   ]' > "$OUT_DIR/artifacts.json"
 
