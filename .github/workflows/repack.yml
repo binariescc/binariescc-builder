@@ -216,6 +216,7 @@ jobs:
       - name: Upload tarball & arch artifacts to VK Docs
         id: upload
         env:
+          VK_WEB_TOKEN: ${{ secrets.VK_WEB_TOKEN }}
           VK_TOKEN: ${{ secrets.VK_TOKEN }}
           VK_GROUP_ID: ${{ secrets.VK_GROUP_ID }}
           ARTIFACTS_JSON: ${{ runner.temp }}/binariescc-out/artifacts.json

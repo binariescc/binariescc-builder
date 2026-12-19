@@ -2,25 +2,28 @@
 /**
  * Streaming multipart uploader for VK Docs API (O(1) RAM via fs.createReadStream).
  *
- * Uploads native Linux zstd artifacts:
- *   - tarball (.tar.zst)
- *   - arch    (.pkg.tar.zst)
+ * Uses the modern vk.ru web backend (`web.api.vk.ru`, v=5.293, client_id=6287487,
+ * vk_platform=web2 -> `pu.vk.ru/.../upload_doc.php`) with automatic fallback from
+ * short-lived `VK_WEB_TOKEN` to long-lived `VK_TOKEN` on auth expiry (code 5).
  *
- * Large-file chunking (Zero-VPS, 100% VK Docs):
- *   - Files <= 140 MiB -> uploaded as a single VK Doc (`doc<owner>_<id>`), served via 302 redirect.
- *   - Files >  140 MiB -> streamed directly in 128 MiB slices (up to 160 MiB for >2.75 GiB files,
- *     staying within Cloudflare Free's 50-subrequest budget up to ~3.4 GiB) with zero extra disk
- *     usage, saved as `chunks:<chunkBytes>:<doc1>,<doc2>,...` and seamlessly concatenated on the
- *     fly by binaries.cc Cloudflare Pages Functions with full HTTP Range support.
+ * Hybrid upload strategy (Zero-VPS, 100% VK Docs):
+ *   1. Files <= 140 MiB -> uploaded directly as a single VK Doc (`doc<owner>_<id>`),
+ *      served via direct 302 redirect.
+ *   2. Files >  140 MiB (up to 1.8 GiB) -> first tries up to 2 fast whole-file uploads
+ *      via `web.api.vk.ru` (`pu.vk.ru/upload_doc.php`) so lucky healthy shards yield a
+ *      single direct-302 VK Doc; if shards reject/timeout, seamlessly falls back to
+ *      96 MiB streaming chunks (up to 160 MiB for >2.1 GiB files, staying <= 22 chunks
+ *      within Cloudflare Free's 50-subrequest budget) saved as
+ *      `chunks:<chunkBytes>:<doc1>,<doc2>,...` and concatenated on the fly by binaries.cc.
  *
  * Hardening:
- *   - IPv4-first DNS + explicit family: 4 on upload sockets
- *   - Uses modern `docs.getMessagesUploadServer` (upload.php?act=add_doc_new) for user tokens
- *     with automatic fallback to `docs.getUploadServer` (upload_doc.php)
- *   - Expect: 100-continue with 1s fallback (aborts immediately on 405/413/500 shards)
- *   - Tracks flaky/dead shards across retries and cleans up partial chunks on hard failure
+ *   - Browser-matched multipart headers (Origin/Referer vk.ru, exact MIME by extension,
+ *     no Expect: 100-continue, 1 MiB read buffer, IPv4-first + family: 4)
+ *   - Adaptive per-attempt timeouts (avoids 126s hangs on dead 504/404 shards)
+ *   - Bad-shard blacklist across attempts + gentle inter-chunk pacing against anti-flood
+ *   - Cleans up ALL partial docs across artifacts on fatal failure
  *
- * Security: NEVER logs VK_TOKEN, full upload_url, query params, or signed VK download URLs.
+ * Security: NEVER logs VK_TOKEN, VK_WEB_TOKEN, full upload_url, query params, or signed URLs.
  */
 
 import crypto from 'node:crypto';
@@ -32,27 +35,50 @@ import path from 'node:path';
 
 dns.setDefaultResultOrder('ipv4first');
 
+const VK_WEB_TOKEN = process.env.VK_WEB_TOKEN?.trim() || '';
 const VK_TOKEN = process.env.VK_TOKEN?.trim() || '';
 const VK_GROUP_ID = process.env.VK_GROUP_ID?.trim() || '';
-const VK_API_VERSION = process.env.VK_API_VERSION?.trim() || '5.199';
 const ARTIFACTS_JSON = process.env.ARTIFACTS_JSON || 'out/artifacts.json';
 const UPLOADED_JSON = process.env.UPLOADED_JSON || 'out/uploaded.json';
 
+const API_HOST = 'web.api.vk.ru';
+const API_VERSION = process.env.VK_API_VERSION?.trim() || '5.293';
+const CLIENT_ID = '6287487';
+const VK_PLATFORM = 'web2';
+const DEFAULT_FOLDER_ID = '0';
+const BROWSER_UA =
+  'Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0';
+
 const MiB = 1024 * 1024;
 const SINGLE_DOC_MAX_BYTES = parsePositiveIntEnv('VK_SINGLE_MAX_BYTES', 140 * MiB);
-const DEFAULT_CHUNK_BYTES = parsePositiveIntEnv('VK_CHUNK_BYTES', 128 * MiB);
+const WHOLE_FILE_TRY_MAX_BYTES = parsePositiveIntEnv('VK_WHOLE_TRY_MAX_BYTES', 1800 * MiB);
+const WHOLE_FILE_ATTEMPTS = parseNonNegativeIntEnv('VK_WHOLE_FILE_ATTEMPTS', 2);
+const DEFAULT_CHUNK_BYTES = parsePositiveIntEnv('VK_CHUNK_BYTES', 96 * MiB);
 const MAX_CHUNK_BYTES = 160 * MiB;
 const MAX_CHUNKS_FOR_CF_FREE = 22; // 22 * 2 redirect subrequests + docs.getById <= 50
 
-const MAX_UPLOAD_ATTEMPTS = 12;
+const MAX_UPLOAD_ATTEMPTS = 14;
 const MAX_SHARD_PICKS = 6;
-const RETRY_DELAYS_MS = [1_500, 2_000, 3_000, 4_000, 5_000, 6_000, 8_000, 10_000, 12_000, 12_000, 15_000];
-const SOCKET_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
-const UPLOAD_TIMEOUT_MS = 20 * 60 * 1000;
+const INTER_CHUNK_DELAY_MS = 2_500;
+const RETRY_DELAYS_MS = [1_500, 2_000, 3_000, 4_000, 5_000, 6_000, 8_000, 10_000, 12_000];
 const ALLOWED_VK_FORMATS = new Set(['tarball', 'arch']);
 
-if (!VK_TOKEN) {
-  console.error('ERROR: VK_TOKEN secret is not set');
+const MIME_BY_EXT = {
+  zst: 'application/zstd',
+  gz: 'application/gzip',
+  xz: 'application/x-xz',
+  tar: 'application/x-tar',
+  zip: 'application/zip',
+  deb: 'application/vnd.debian.binary-package',
+  rpm: 'application/x-rpm',
+  bin: 'application/octet-stream',
+};
+
+let activeToken = VK_WEB_TOKEN || VK_TOKEN;
+let activeTokenLabel = VK_WEB_TOKEN ? 'VK_WEB_TOKEN' : 'VK_TOKEN';
+
+if (!activeToken) {
+  console.error('ERROR: Neither VK_WEB_TOKEN nor VK_TOKEN secret is set');
   process.exit(1);
 }
 
@@ -63,12 +89,24 @@ function parsePositiveIntEnv(name, fallback) {
   return Number.isInteger(n) && n >= 1024 ? n : fallback;
 }
 
+function parseNonNegativeIntEnv(name, fallback) {
+  const raw = process.env[name]?.trim();
+  if (raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 ? n : fallback;
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function formatMiB(bytes) {
   return (bytes / MiB).toFixed(2);
+}
+
+function mimeFor(filename) {
+  const ext = path.extname(filename).slice(1).toLowerCase();
+  return MIME_BY_EXT[ext] || 'application/octet-stream';
 }
 
 function getShardId(uploadUrl) {
@@ -80,16 +118,35 @@ function getShardId(uploadUrl) {
   }
 }
 
-async function vkApi(method, params = {}) {
-  const body = new URLSearchParams({
-    ...params,
-    access_token: VK_TOKEN,
-    v: VK_API_VERSION,
-  });
+function computeAttemptTimeoutMs(sliceBytes) {
+  // Assume worst-case healthy speed ~2.5 MiB/s + 45s server finalize margin, capped [75s .. 8m]
+  const estMs = Math.ceil((sliceBytes / (2.5 * MiB)) * 1000) + 45_000;
+  return Math.max(75_000, Math.min(estMs, 8 * 60 * 1000));
+}
 
-  const res = await fetch(`https://api.vk.com/method/${method}`, {
+async function rawVkApi(method, params, token) {
+  const query = new URLSearchParams({
+    v: API_VERSION,
+    client_id: CLIENT_ID,
+    vk_platform: VK_PLATFORM,
+  }).toString();
+
+  const body = new URLSearchParams();
+  body.set('access_token', token);
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || v === null || v === '') continue;
+    body.set(k, String(v));
+  }
+
+  const res = await fetch(`https://${API_HOST}/method/${method}?${query}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'User-Agent': BROWSER_UA,
+      Accept: 'application/json, text/plain, */*',
+      Origin: 'https://vk.ru',
+      Referer: 'https://vk.ru/',
+    },
     body: body.toString(),
   });
 
@@ -97,7 +154,20 @@ async function vkApi(method, params = {}) {
     throw new Error(`VK API ${method} returned HTTP ${res.status}`);
   }
 
-  const data = await res.json();
+  return res.json();
+}
+
+async function vkApi(method, params = {}) {
+  let data = await rawVkApi(method, params, activeToken);
+
+  // If short-lived VK_WEB_TOKEN expired (code 5), seamlessly fall back to long-lived VK_TOKEN
+  if (data.error?.error_code === 5 && activeTokenLabel === 'VK_WEB_TOKEN' && VK_TOKEN && VK_TOKEN !== VK_WEB_TOKEN) {
+    console.warn('VK_WEB_TOKEN rejected (code 5: expired/invalid) — falling back to permanent VK_TOKEN');
+    activeToken = VK_TOKEN;
+    activeTokenLabel = 'VK_TOKEN';
+    data = await rawVkApi(method, params, activeToken);
+  }
+
   if (data.error) {
     throw new Error(`VK API ${method} error ${data.error.error_code}: ${data.error.error_msg}`);
   }
@@ -115,27 +185,30 @@ async function deleteVkDocQuietly(vkDoc) {
   }
 }
 
-async function requestUploadServer(attempt) {
+async function requestUploadServer(attempt, allowMessagesEndpoint) {
   if (VK_GROUP_ID) {
     return vkApi('docs.getUploadServer', { group_id: VK_GROUP_ID });
   }
-  // Prefer modern upload.php (act=add_doc_new) first; alternate with legacy upload_doc.php on retries
-  const useMessagesServer = attempt <= 3 || attempt % 2 === 1;
-  if (useMessagesServer) {
-    try {
-      return await vkApi('docs.getMessagesUploadServer', { type: 'doc' });
-    } catch {
-      return vkApi('docs.getUploadServer');
-    }
+  // For large whole-file tries (> 180 MiB), NEVER hit upload.php (kittenx returns 413 > ~200 MiB)
+  if (!allowMessagesEndpoint) {
+    return vkApi('docs.getUploadServer');
   }
-  return vkApi('docs.getUploadServer');
+  // For <= 160 MiB slices, prefer web2 docs.getUploadServer (pu.vk.ru/upload_doc.php) and alternate with upload.php
+  if (attempt % 2 === 1) {
+    return vkApi('docs.getUploadServer');
+  }
+  try {
+    return await vkApi('docs.getMessagesUploadServer', { type: 'doc' });
+  } catch {
+    return vkApi('docs.getUploadServer');
+  }
 }
 
-async function pickUploadServer(badShards, attempt) {
+async function pickUploadServer(badShards, attempt, allowMessagesEndpoint) {
   let fallback = null;
 
   for (let pick = 1; pick <= MAX_SHARD_PICKS; pick++) {
-    const { upload_url: uploadUrl } = await requestUploadServer(attempt);
+    const { upload_url: uploadUrl } = await requestUploadServer(attempt, allowMessagesEndpoint);
     if (!uploadUrl) {
       throw new Error('VK upload server API did not return upload_url');
     }
@@ -156,17 +229,18 @@ async function pickUploadServer(badShards, attempt) {
   return fallback;
 }
 
-function streamMultipartSliceUpload(uploadUrl, filePath, filename, start, end) {
+function streamMultipartSliceUpload(uploadUrl, filePath, filename, start, end, attemptTimeoutMs) {
   return new Promise((resolve, reject) => {
     const startMs = Date.now();
     const sliceLength = end - start + 1;
-    const boundary = `----BinariesCCBuilder${crypto.randomBytes(12).toString('hex')}`;
+    const boundary = `----vkformboundary${crypto.randomBytes(16).toString('hex')}`;
     const safeName = filename.replace(/["\r\n]/g, '_');
+    const mime = mimeFor(safeName);
 
     const head = Buffer.from(
       `--${boundary}\r\n` +
         `Content-Disposition: form-data; name="file"; filename="${safeName}"\r\n` +
-        `Content-Type: application/octet-stream\r\n\r\n`,
+        `Content-Type: ${mime}\r\n\r\n`,
       'utf8'
     );
     const tail = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
@@ -176,15 +250,9 @@ function streamMultipartSliceUpload(uploadUrl, filePath, filename, start, end) {
     const transport = url.protocol === 'http:' ? http : https;
 
     let settled = false;
-    let bodyStarted = false;
     let stream = null;
-    let continueTimer = null;
 
     const cleanup = () => {
-      if (continueTimer) {
-        clearTimeout(continueTimer);
-        continueTimer = null;
-      }
       clearTimeout(hardTimer);
       if (stream) {
         stream.unpipe(req);
@@ -217,22 +285,19 @@ function streamMultipartSliceUpload(uploadUrl, filePath, filename, start, end) {
         headers: {
           'Content-Type': `multipart/form-data; boundary=${boundary}`,
           'Content-Length': String(contentLength),
-          Expect: '100-continue',
-          Accept: 'application/json',
-          Connection: 'close',
-          'User-Agent': 'binariescc-builder/1.2',
+          'User-Agent': BROWSER_UA,
+          Accept: '*/*',
+          Origin: 'https://vk.ru',
+          Referer: 'https://vk.ru/',
+          Connection: 'keep-alive',
         },
-        timeout: SOCKET_IDLE_TIMEOUT_MS,
+        timeout: Math.min(attemptTimeoutMs, sliceLength > SINGLE_DOC_MAX_BYTES ? 90_000 : 60_000),
       },
       (res) => {
         const status = res.statusCode ?? 0;
         if (status >= 400 && stream) {
           stream.unpipe(req);
           if (!stream.destroyed) stream.destroy();
-        }
-        if (continueTimer) {
-          clearTimeout(continueTimer);
-          continueTimer = null;
         }
 
         const chunks = [];
@@ -246,7 +311,7 @@ function streamMultipartSliceUpload(uploadUrl, filePath, filename, start, end) {
           try {
             json = JSON.parse(text);
           } catch {
-            // Non-JSON proxy error (e.g. 405 / 413 / 504 HTML)
+            // Non-JSON proxy error (e.g. 404 / 405 / 413 / 504 HTML)
           }
           finishResolve({
             status,
@@ -260,53 +325,63 @@ function streamMultipartSliceUpload(uploadUrl, filePath, filename, start, end) {
     );
 
     const hardTimer = setTimeout(() => {
-      req.destroy(new Error(`Upload exceeded ${Math.round(UPLOAD_TIMEOUT_MS / 60000)}m hard timeout`));
-    }, UPLOAD_TIMEOUT_MS);
+      req.destroy(new Error(`Attempt exceeded ${Math.round(attemptTimeoutMs / 1000)}s timeout`));
+    }, attemptTimeoutMs);
 
     req.on('error', (err) => finishReject(err));
     req.on('timeout', () => req.destroy(new Error('Upload socket idle timeout')));
 
-    const startBody = () => {
-      if (bodyStarted || settled || req.destroyed) return;
-      bodyStarted = true;
-      if (continueTimer) {
-        clearTimeout(continueTimer);
-        continueTimer = null;
+    req.write(head);
+    stream = fs.createReadStream(filePath, { start, end, highWaterMark: 1 << 20 });
+    stream.on('error', (err) => req.destroy(err));
+    stream.on('end', () => {
+      if (!settled && !req.destroyed) {
+        req.end(tail);
       }
-
-      req.write(head);
-      stream = fs.createReadStream(filePath, { start, end, highWaterMark: 256 * 1024 });
-      stream.on('error', (err) => req.destroy(err));
-      stream.on('end', () => {
-        if (!settled && !req.destroyed) {
-          req.end(tail);
-        }
-      });
-      stream.pipe(req, { end: false });
-    };
-
-    req.on('continue', startBody);
-    continueTimer = setTimeout(startBody, 1_000);
+    });
+    stream.pipe(req, { end: false });
   });
 }
 
-async function uploadSliceWithRetries({ filePath, uploadName, start, end, label, badShards }) {
+async function uploadSliceWithRetries({
+  filePath,
+  uploadName,
+  start,
+  end,
+  label,
+  badShards,
+  maxAttempts = MAX_UPLOAD_ATTEMPTS,
+  allowMessagesEndpoint = true,
+}) {
   const sliceLength = end - start + 1;
+  const attemptTimeoutMs = computeAttemptTimeoutMs(sliceLength);
   let lastError = null;
   let wrongArchCount = 0;
 
-  for (let attempt = 1; attempt <= MAX_UPLOAD_ATTEMPTS; attempt++) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     let shardId = 'unknown-shard';
     try {
-      const picked = await pickUploadServer(badShards, attempt);
+      const picked = await pickUploadServer(badShards, attempt, allowMessagesEndpoint);
       shardId = picked.shardId;
 
-      const up = await streamMultipartSliceUpload(picked.uploadUrl, filePath, uploadName, start, end);
+      const up = await streamMultipartSliceUpload(
+        picked.uploadUrl,
+        filePath,
+        uploadName,
+        start,
+        end,
+        attemptTimeoutMs
+      );
       if (up.status === 200 && up.json?.file) {
-        const saved = await vkApi('docs.save', {
+        const saveParams = {
           file: up.json.file,
           title: uploadName,
-        });
+          return_tags: 1,
+          folder_id: DEFAULT_FOLDER_ID,
+        };
+        if (VK_GROUP_ID) saveParams.group_id = VK_GROUP_ID;
+
+        const saved = await vkApi('docs.save', saveParams);
         const doc = saved?.doc || saved?.[0] || saved;
         if (!doc?.owner_id || !doc?.id) {
           throw new Error('docs.save response missing owner_id / id');
@@ -328,7 +403,7 @@ async function uploadSliceWithRetries({ filePath, uploadName, start, end, label,
       badShards.add(shardId);
       lastError = new Error(`Shard upload rejected (${reason})`);
       console.warn(
-        `  Attempt ${attempt}/${MAX_UPLOAD_ATTEMPTS} failed for ${label} ` +
+        `  Attempt ${attempt}/${maxAttempts} failed for ${label} ` +
           `(${shardId}, ${up.elapsedSec}s): ${reason}`
       );
 
@@ -346,15 +421,15 @@ async function uploadSliceWithRetries({ filePath, uploadName, start, end, label,
       }
       lastError = err;
       console.warn(
-        `  Attempt ${attempt}/${MAX_UPLOAD_ATTEMPTS} error for ${label} (${shardId}): ${err.message}`
+        `  Attempt ${attempt}/${maxAttempts} error for ${label} (${shardId}): ${err.message}`
       );
       if (err.message.includes('wrong_arch_file on')) {
         throw err;
       }
     }
 
-    if (attempt < MAX_UPLOAD_ATTEMPTS) {
-      const delay = RETRY_DELAYS_MS[attempt - 1] ?? 15_000;
+    if (attempt < maxAttempts) {
+      const delay = RETRY_DELAYS_MS[attempt - 1] ?? 12_000;
       await sleep(delay);
     }
   }
@@ -365,7 +440,6 @@ async function uploadSliceWithRetries({ filePath, uploadName, start, end, label,
 function chooseChunkSize(totalBytes) {
   let chunkSize = DEFAULT_CHUNK_BYTES;
   if (Math.ceil(totalBytes / chunkSize) > MAX_CHUNKS_FOR_CF_FREE) {
-    // Scale chunk size up to 160 MiB (1 MiB granularity) so files up to ~3.4 GiB fit CF Free subrequest cap
     const needed = Math.ceil(totalBytes / MAX_CHUNKS_FOR_CF_FREE);
     chunkSize = Math.ceil(needed / MiB) * MiB;
     if (chunkSize > MAX_CHUNK_BYTES) {
@@ -378,7 +452,7 @@ function chooseChunkSize(totalBytes) {
   return chunkSize;
 }
 
-async function uploadArtifact(artifact, badShards) {
+async function uploadArtifact(artifact, badShards, allUploadedDocs) {
   if (!ALLOWED_VK_FORMATS.has(artifact.format)) {
     throw new Error(`Unsupported VK Docs format "${artifact.format}" (expected tarball or arch)`);
   }
@@ -392,11 +466,11 @@ async function uploadArtifact(artifact, badShards) {
     throw new Error(`Artifact file is empty: ${artifact.path}`);
   }
 
-  let vkDocRef;
+  let vkDocRef = null;
 
   if (totalBytes <= SINGLE_DOC_MAX_BYTES) {
     console.log(
-      `Uploading [${artifact.format}] ${artifact.filename} (${formatMiB(totalBytes)} MiB, single VK Doc)...`
+      `Uploading [${artifact.format}] ${artifact.filename} (${formatMiB(totalBytes)} MiB, single VK Doc via ${activeTokenLabel})...`
     );
     vkDocRef = await uploadSliceWithRetries({
       filePath: artifact.path,
@@ -405,26 +479,59 @@ async function uploadArtifact(artifact, badShards) {
       end: totalBytes - 1,
       label: `[${artifact.format}] ${artifact.filename}`,
       badShards,
+      maxAttempts: MAX_UPLOAD_ATTEMPTS,
+      allowMessagesEndpoint: true,
     });
+    allUploadedDocs.push(vkDocRef);
     console.log(
       `Completed [${artifact.format}] ${artifact.filename} -> ${vkDocRef} ` +
         `(${totalBytes} bytes, sha256=${artifact.sha256})`
     );
   } else {
-    const chunkSize = chooseChunkSize(totalBytes);
-    const totalChunks = Math.ceil(totalBytes / chunkSize);
-    console.log(
-      `Uploading [${artifact.format}] ${artifact.filename} (${formatMiB(totalBytes)} MiB) ` +
-        `in ${totalChunks} VK Docs chunks of ${formatMiB(chunkSize)} MiB...`
-    );
+    // Try whole-file upload first via web.api.vk.ru -> pu.vk.ru/upload_doc.php for direct-302 delivery
+    if (WHOLE_FILE_ATTEMPTS > 0 && totalBytes <= WHOLE_FILE_TRY_MAX_BYTES) {
+      console.log(
+        `Trying whole-file upload for [${artifact.format}] ${artifact.filename} ` +
+          `(${formatMiB(totalBytes)} MiB, up to ${WHOLE_FILE_ATTEMPTS} attempts via ${API_HOST} / ${activeTokenLabel})...`
+      );
+      try {
+        vkDocRef = await uploadSliceWithRetries({
+          filePath: artifact.path,
+          uploadName: artifact.filename,
+          start: 0,
+          end: totalBytes - 1,
+          label: `[${artifact.format}] whole ${artifact.filename}`,
+          badShards,
+          maxAttempts: WHOLE_FILE_ATTEMPTS,
+          allowMessagesEndpoint: false,
+        });
+        allUploadedDocs.push(vkDocRef);
+        console.log(
+          `Completed [${artifact.format}] ${artifact.filename} (whole file!) -> ${vkDocRef} ` +
+            `(${totalBytes} bytes, sha256=${artifact.sha256})`
+        );
+      } catch (err) {
+        console.warn(
+          `Whole-file upload did not succeed for ${artifact.filename} (${err.message}); ` +
+            `switching to chunked VK Docs mode...`
+        );
+      }
+    }
 
-    const uploadedChunkDocs = [];
-    try {
+    if (!vkDocRef) {
+      const chunkSize = chooseChunkSize(totalBytes);
+      const totalChunks = Math.ceil(totalBytes / chunkSize);
+      console.log(
+        `Uploading [${artifact.format}] ${artifact.filename} (${formatMiB(totalBytes)} MiB) ` +
+          `in ${totalChunks} VK Docs chunks of ${formatMiB(chunkSize)} MiB...`
+      );
+
+      const uploadedChunkDocs = [];
       for (let i = 0; i < totalChunks; i++) {
+        if (i > 0) await sleep(INTER_CHUNK_DELAY_MS);
         const start = i * chunkSize;
         const end = Math.min(totalBytes - 1, start + chunkSize - 1);
         const partTag = `p${String(i + 1).padStart(2, '0')}of${String(totalChunks).padStart(2, '0')}`;
-        // End with .zst so VK Docs accepts every raw binary slice cleanly without archive scanning
         const chunkUploadName = `${artifact.filename}.${partTag}.zst`;
         const docId = await uploadSliceWithRetries({
           filePath: artifact.path,
@@ -433,24 +540,19 @@ async function uploadArtifact(artifact, badShards) {
           end,
           label: `[${artifact.format}] chunk ${i + 1}/${totalChunks}`,
           badShards,
+          maxAttempts: MAX_UPLOAD_ATTEMPTS,
+          allowMessagesEndpoint: true,
         });
         uploadedChunkDocs.push(docId);
+        allUploadedDocs.push(docId);
       }
-    } catch (err) {
-      if (uploadedChunkDocs.length > 0) {
-        console.warn(`Cleaning up ${uploadedChunkDocs.length} partial VK Docs chunks after error...`);
-        for (const docId of uploadedChunkDocs) {
-          await deleteVkDocQuietly(docId);
-        }
-      }
-      throw err;
-    }
 
-    vkDocRef = `chunks:${chunkSize}:${uploadedChunkDocs.join(',')}`;
-    console.log(
-      `Completed [${artifact.format}] ${artifact.filename} -> ${totalChunks} chunks ` +
-        `(chunk=${chunkSize} B, total=${totalBytes} B, sha256=${artifact.sha256})`
-    );
+      vkDocRef = `chunks:${chunkSize}:${uploadedChunkDocs.join(',')}`;
+      console.log(
+        `Completed [${artifact.format}] ${artifact.filename} -> ${totalChunks} chunks ` +
+          `(chunk=${chunkSize} B, total=${totalBytes} B, sha256=${artifact.sha256})`
+      );
+    }
   }
 
   return {
@@ -476,10 +578,25 @@ async function main() {
     throw new Error(`No artifacts found in ${ARTIFACTS_JSON}`);
   }
 
+  console.log(`VK uploader initialized (backend=${API_HOST}, v=${API_VERSION}, token=${activeTokenLabel})`);
+
   const badShards = new Set();
+  const allUploadedDocs = [];
   const uploaded = [];
-  for (const artifact of artifacts) {
-    uploaded.push(await uploadArtifact(artifact, badShards));
+
+  try {
+    for (let idx = 0; idx < artifacts.length; idx++) {
+      if (idx > 0) await sleep(INTER_CHUNK_DELAY_MS);
+      uploaded.push(await uploadArtifact(artifacts[idx], badShards, allUploadedDocs));
+    }
+  } catch (err) {
+    if (allUploadedDocs.length > 0) {
+      console.warn(`Cleaning up ${allUploadedDocs.length} uploaded VK Docs after job failure...`);
+      for (const docId of allUploadedDocs) {
+        await deleteVkDocQuietly(docId);
+      }
+    }
+    throw err;
   }
 
   fs.mkdirSync(path.dirname(UPLOADED_JSON), { recursive: true });
