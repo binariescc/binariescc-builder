@@ -25,19 +25,26 @@ set -euo pipefail
 : "${HOMEPAGE:=https://binaries.cc}"
 : "${PACKAGER_ID:=binaries.cc <maintainers@binaries.cc>}"
 
-if [[ ! "$PKGREL" =~ ^[1-9][0-9]*$ ]]; then
-  echo "ERROR: Invalid PKGREL '$PKGREL'" >&2
+fail() {
+  local msg="$1"
+  if [[ -n "${ERROR_FILE:-}" ]]; then
+    mkdir -p "$(dirname "$ERROR_FILE")" 2>/dev/null || true
+    printf '%s\n' "$msg" > "$ERROR_FILE" 2>/dev/null || true
+  fi
+  echo "ERROR: $msg" >&2
   exit 1
+}
+
+if [[ ! "$PKGREL" =~ ^[1-9][0-9]*$ ]]; then
+  fail "Invalid PKGREL '$PKGREL'"
 fi
 
 if [[ ! "$SLUG" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]]; then
-  echo "ERROR: Invalid SLUG '$SLUG'" >&2
-  exit 1
+  fail "Invalid SLUG '$SLUG'"
 fi
 
 if [[ ! -f "$SOURCE_FILE" ]]; then
-  echo "ERROR: SOURCE_FILE not found: $SOURCE_FILE" >&2
-  exit 1
+  fail "SOURCE_FILE not found: $SOURCE_FILE"
 fi
 
 WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/binariescc-repack.XXXXXX")"
@@ -51,7 +58,7 @@ mkdir -p "$STAGE_DIR" "$EXTRACT_DIR" "$OUT_DIR"
 case "$ARCH" in
   x86_64|amd64) NFPM_ARCH="amd64"; PKG_ARCH="x86_64" ;;
   aarch64|arm64) NFPM_ARCH="arm64"; PKG_ARCH="aarch64" ;;
-  *) echo "ERROR: Unsupported ARCH '$ARCH'" >&2; exit 1 ;;
+  *) fail "Unsupported ARCH '$ARCH'" ;;
 esac
 
 # Normalize version for Arch Linux pkgver (strip leading v, replace hyphens/spaces)
@@ -68,7 +75,7 @@ if [[ "$SOURCE_LOWER" == *.appimage ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Map common ELF SONAMEs to Arch Linux (and deb/rpm) package names
+# Map common ELF SONAMEs to Arch Linux package names
 # ---------------------------------------------------------------------------
 declare -A LIB_TO_ARCH=(
   ["libc.so.6"]="glibc"
@@ -193,8 +200,7 @@ if [[ "$IS_APPIMAGE" -eq 1 ]]; then
   )
 
   if [[ ! -d "$EXTRACT_DIR/squashfs-root" ]]; then
-    echo "ERROR: AppImage extraction did not produce squashfs-root" >&2
-    exit 1
+    fail "AppImage extraction did not produce squashfs-root"
   fi
 
   OPT_STAGE="$STAGE_DIR/opt-payload"
@@ -265,8 +271,7 @@ else
         cp "$SOURCE_FILE" "$EXTRACT_DIR/$SLUG"
         chmod +x "$EXTRACT_DIR/$SLUG"
       else
-        echo "ERROR: Unsupported archive/file format: $SOURCE_BASENAME" >&2
-        exit 1
+        fail "Unsupported archive/file format: $SOURCE_BASENAME"
       fi
       ;;
   esac
@@ -296,8 +301,7 @@ else
     elif [[ -f "$EXTRACT_DIR/$BIN_PATH" ]]; then
       MAIN_BIN="$EXTRACT_DIR/$BIN_PATH"
     else
-      echo "ERROR: Specified BIN_PATH '$BIN_PATH' not found inside archive" >&2
-      exit 1
+      fail "Specified BIN_PATH '$BIN_PATH' not found inside archive"
     fi
   else
     # 1) Exact basename match with SLUG (executable ELF)
@@ -333,8 +337,7 @@ else
   fi
 
   if [[ -z "$MAIN_BIN" ]]; then
-    echo "ERROR: Could not locate an ELF executable inside $SOURCE_BASENAME (set bin_path manually)" >&2
-    exit 1
+    fail "Could not locate an ELF executable inside $SOURCE_BASENAME (set bin_path manually)"
   fi
 
   chmod +x "$MAIN_BIN"
@@ -459,7 +462,7 @@ if [[ -n "${GPG_PRIVATE_KEY:-}" ]]; then
   printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --homedir "$GPG_HOME" --batch --quiet --import
   gpg --homedir "$GPG_HOME" --batch --yes --pinentry-mode loopback \
     --detach-sign --output "${ARCH_OUT}.sig" "$ARCH_OUT"
-  gpg --homedir "$GPG_HOME" --batch --quiet --verify "${ARCH_OUT}.sig" "$ARCH_OUT"
+  gpg --homedir "$GPG_HOME" --batch --quiet --trust-model always --verify "${ARCH_OUT}.sig" "$ARCH_OUT"
   PGP_SIG_B64="$(base64 -w0 "${ARCH_OUT}.sig")"
   rm -rf "$GPG_HOME"
   echo "Signed and verified Arch package with GPG (${#PGP_SIG_B64} base64 chars)"

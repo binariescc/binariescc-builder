@@ -5,7 +5,10 @@
  */
 
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
+
+dns.setDefaultResultOrder('ipv4first');
 
 const WEBHOOK_URL = process.env.WEBHOOK_URL?.trim() || '';
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET?.trim() || '';
@@ -99,6 +102,7 @@ async function main() {
           'X-Signature-256': signature,
         },
         body: rawBody,
+        signal: AbortSignal.timeout(15_000),
       });
 
       const text = await res.text();

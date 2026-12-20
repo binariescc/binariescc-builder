@@ -95,6 +95,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: repack-${{ inputs.slug }}
+  cancel-in-progress: false
+
 jobs:
   repack:
     runs-on: ubuntu-24.04
@@ -125,8 +129,12 @@ jobs:
 
       - name: Configure temp and output directories
         run: |
-          echo "TMPDIR=${RUNNER_TEMP}" >> "$GITHUB_ENV"
-          echo "OUT_DIR=${RUNNER_TEMP}/binariescc-out" >> "$GITHUB_ENV"
+          mkdir -p "${RUNNER_TEMP}/binariescc-out" "${RUNNER_TEMP}/binariescc-src"
+          {
+            echo "TMPDIR=${RUNNER_TEMP}"
+            echo "OUT_DIR=${RUNNER_TEMP}/binariescc-out"
+            echo "ERROR_FILE=${RUNNER_TEMP}/binariescc-out/error.txt"
+          } >> "$GITHUB_ENV"
 
       - name: Notify webhook (running)
         continue-on-error: true
@@ -137,17 +145,43 @@ jobs:
           BUILD_STATUS: running
         run: node scripts/notify-webhook.mjs
 
-      - name: Free runner disk space (for packages up to 4 GB)
+      - name: Ensure runner disk space (>= 18 GB free)
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
-          df -h / "$RUNNER_TEMP"
+          set -euo pipefail
+          avail_gb() {
+            df -BG --output=avail "$RUNNER_TEMP" | tail -n 1 | tr -dc '0-9'
+          }
+          FREE_GB="$(avail_gb)"
+          echo "Available space on RUNNER_TEMP: ${FREE_GB}G"
+          if [[ "$FREE_GB" -lt 18 ]]; then
+            echo "Freeing /usr/share/dotnet and /opt/ghc..."
+            sudo rm -rf /usr/share/dotnet /opt/ghc
+            FREE_GB="$(avail_gb)"
+            echo "Available after quick cleanup: ${FREE_GB}G"
+          fi
+          if [[ "$FREE_GB" -lt 18 ]]; then
+            echo "Freeing /usr/local/lib/android..."
+            sudo rm -rf /usr/local/lib/android
+          fi
+          df -h "$RUNNER_TEMP"
 
-      - name: Install nFPM and packaging utilities
+      - name: Install nFPM and verify packaging tools
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq binutils zstd xz-utils jq file unzip curl tar gnupg
+          set -euo pipefail
+          MISSING=()
+          for pair in "readelf:binutils" "zstd:zstd" "xz:xz-utils" "jq:jq" "file:file" "unzip:unzip" "curl:curl" "tar:tar" "gpg:gnupg"; do
+            cmd="${pair%%:*}"
+            pkg="${pair#*:}"
+            command -v "$cmd" >/dev/null 2>&1 || MISSING+=("$pkg")
+          done
+          if [[ "${#MISSING[@]}" -gt 0 ]]; then
+            echo "Installing missing utilities: ${MISSING[*]}"
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq "${MISSING[@]}"
+          fi
           NFPM_VERSION="2.41.2"
-          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
             | sudo tar -xz -C /usr/local/bin nfpm
           nfpm --version
 
@@ -160,45 +194,49 @@ jobs:
         run: |
           set -euo pipefail
           SRC_DIR="${RUNNER_TEMP}/binariescc-src"
-          mkdir -p "$SRC_DIR" "$OUT_DIR"
 
           if [[ "$SOURCE_TYPE" == "gdrive" ]]; then
             if [[ ! "$SOURCE_REF" =~ ^[a-zA-Z0-9_-]{8,128}$ ]]; then
+              echo "Invalid Google Drive file ID format" > "$ERROR_FILE"
               echo "ERROR: Invalid Google Drive file ID format" >&2
               exit 1
             fi
-            TOKEN_JSON="$(curl -fsS -X POST https://oauth2.googleapis.com/token \
+            TOKEN_JSON="$(curl -fsS --max-time 30 -X POST https://oauth2.googleapis.com/token \
               -d "client_id=${GOOGLE_CLIENT_ID}" \
               -d "client_secret=${GOOGLE_CLIENT_SECRET}" \
               -d "refresh_token=${GOOGLE_REFRESH_TOKEN}" \
               -d "grant_type=refresh_token")"
             GD_TOKEN="$(jq -r '.access_token // empty' <<<"$TOKEN_JSON")"
             if [[ -z "$GD_TOKEN" ]]; then
+              echo "Failed to obtain Google Drive access token" > "$ERROR_FILE"
               echo "ERROR: Failed to obtain Google Drive access token" >&2
               exit 1
             fi
             echo "::add-mask::$GD_TOKEN"
 
-            META_JSON="$(curl -fsS -H "Authorization: Bearer ${GD_TOKEN}" \
+            META_JSON="$(curl -fsS --max-time 30 -H "Authorization: Bearer ${GD_TOKEN}" \
               "https://www.googleapis.com/drive/v3/files/${SOURCE_REF}?fields=name,size")"
-            ORIG_NAME="$(jq -r '.name // "source.tar.gz"' <<<"$META_JSON" | tr '/' '_' | tr -d '\r\n')"
+            ORIG_NAME="$(jq -r '.name // "source.tar.zst"' <<<"$META_JSON" | tr '/' '_' | tr -d '\r\n')"
             SRC_FILE="${SRC_DIR}/${ORIG_NAME}"
             echo "Downloading staged Drive file '${ORIG_NAME}'..."
-            curl -fsSL --retry 3 --retry-delay 3 \
+            curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 600 \
               -H "Authorization: Bearer ${GD_TOKEN}" \
               "https://www.googleapis.com/drive/v3/files/${SOURCE_REF}?alt=media" \
               -o "$SRC_FILE"
           elif [[ "$SOURCE_TYPE" == "url" ]]; then
             if [[ "$SOURCE_REF" != https://* ]]; then
+              echo "Direct source_ref must be an https:// URL" > "$ERROR_FILE"
               echo "ERROR: Direct source_ref must be an https:// URL" >&2
               exit 1
             fi
             URL_BASE="$(basename "${SOURCE_REF%%\?*}")"
-            [[ -z "$URL_BASE" || "$URL_BASE" == "/" ]] && URL_BASE="${SLUG}.tar.gz"
+            [[ -z "$URL_BASE" || "$URL_BASE" == "/" ]] && URL_BASE="${SLUG}.tar.zst"
             SRC_FILE="${SRC_DIR}/${URL_BASE}"
             echo "Downloading from URL into '${URL_BASE}'..."
-            curl -fsSL --retry 3 --retry-delay 3 "$SOURCE_REF" -o "$SRC_FILE"
+            curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 600 \
+              "$SOURCE_REF" -o "$SRC_FILE"
           else
+            echo "Unknown source_type '${SOURCE_TYPE}'" > "$ERROR_FILE"
             echo "ERROR: Unknown source_type '$SOURCE_TYPE'" >&2
             exit 1
           fi
@@ -213,7 +251,7 @@ jobs:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
         run: bash scripts/repack.sh
 
-      - name: Upload tarball & arch artifacts to VK Docs
+      - name: Upload artifacts to VK Docs (web2)
         id: upload
         env:
           VK_WEB_TOKEN: ${{ secrets.VK_WEB_TOKEN }}
@@ -234,7 +272,7 @@ jobs:
           if [[ ! "$SOURCE_REF" =~ ^[a-zA-Z0-9_-]{8,128}$ ]]; then
             exit 0
           fi
-          TOKEN_JSON="$(curl -fsS -X POST https://oauth2.googleapis.com/token \
+          TOKEN_JSON="$(curl -fsS --max-time 30 -X POST https://oauth2.googleapis.com/token \
             -d "client_id=${GOOGLE_CLIENT_ID}" \
             -d "client_secret=${GOOGLE_CLIENT_SECRET}" \
             -d "refresh_token=${GOOGLE_REFRESH_TOKEN}" \
@@ -245,7 +283,7 @@ jobs:
             exit 0
           fi
           echo "::add-mask::$GD_TOKEN"
-          HTTP_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE \
+          HTTP_CODE="$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' -X DELETE \
             -H "Authorization: Bearer ${GD_TOKEN}" \
             "https://www.googleapis.com/drive/v3/files/${SOURCE_REF}")"
           echo "Google Drive cleanup finished (HTTP ${HTTP_CODE})"
@@ -266,7 +304,13 @@ jobs:
             export ERROR_MESSAGE=""
           else
             export BUILD_STATUS="failed"
-            if [[ "$DOWNLOAD_OUTCOME" != "success" ]]; then
+            DETAIL=""
+            if [[ -n "${ERROR_FILE:-}" && -f "$ERROR_FILE" ]]; then
+              DETAIL="$(head -c 240 "$ERROR_FILE" | tr '\r\n' ' ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')"
+            fi
+            if [[ -n "$DETAIL" ]]; then
+              export ERROR_MESSAGE="$DETAIL"
+            elif [[ "$DOWNLOAD_OUTCOME" != "success" ]]; then
               export ERROR_MESSAGE="Source download failed (${DOWNLOAD_OUTCOME})"
             elif [[ "$REPACK_OUTCOME" != "success" ]]; then
               export ERROR_MESSAGE="Repack failed (${REPACK_OUTCOME})"
