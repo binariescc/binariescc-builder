@@ -17,6 +17,12 @@
  *   - 75s socket idle timeout + adaptive hard attempt timeout (avoids 126-145s hangs on stuck shards)
  *   - Full cleanup of uploaded VK Docs from the current run if a later artifact fails
  *   - Writes concise sanitized failure reason to ERROR_FILE (if set) for webhook/D1 diagnostics
+ *   - CAPTCHA bypass: VK can answer a docs.* call or upload_doc.php with a
+ *     captcha challenge (`error_code: 14` + captcha_sid/captcha_img). The
+ *     script solves it via CAPTCHA_API_KEY (2captcha/rucaptcha/capmonster),
+ *     CAPTCHA_SOLVER_URL (custom HTTP) or an interactive prompt, then repeats
+ *     the exact same call with `captcha_sid` + `captcha_key` added —
+ *     matching what the vk.ru web client sends.
  *
  * Security: NEVER logs VK_TOKEN, VK_WEB_TOKEN, full upload_url, query params, or signed download URLs.
  */
@@ -44,6 +50,39 @@ const VK_PLATFORM = 'web2';
 const DEFAULT_FOLDER_ID = '0';
 const BROWSER_UA =
   'Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0';
+
+// ---------------------------------------------------------------------------
+// CAPTCHA bypass
+// ---------------------------------------------------------------------------
+// VK returns `error_code: 14` with `captcha_sid`, `captcha_img`, `captcha_type`,
+// `is_refresh_enabled`, `captcha_ts`, `captcha_attempt` when it suspects a bot.
+// To pass it, repeat the very same method call with `captcha_sid` + `captcha_key`
+// (and optionally `is_sound_captcha`) added to its params.
+//
+// The solution comes from one of two backends, selected by env:
+//   CAPTCHA_API_KEY  — 2captcha / rucaptcha / capmonster compatible service
+//                      (POST in.php method=base64 -> GET res.php action=get)
+//   CAPTCHA_SOLVER_URL — custom HTTP solver: POST {captcha_sid, captcha_img,
+//                        captcha_type} -> {captcha_key}
+// When neither is set and the process has a TTY, the image URL is printed and
+// the key is read from stdin (handy for local one-off runs).
+//
+// CAPTCHA_SERVICE selects the 2captcha-compatible host (default rucaptcha.com,
+// also 2captcha.com / capmonster.cloud / any clone).
+const CAPTCHA_API_KEY = process.env.CAPTCHA_API_KEY?.trim() || '';
+const CAPTCHA_SERVICE = (process.env.CAPTCHA_SERVICE?.trim() || 'rucaptcha.com').replace(/^https?:\/\//, '');
+const CAPTCHA_SOLVER_URL = process.env.CAPTCHA_SOLVER_URL?.trim() || '';
+// VLM backend: any OpenAI-compatible vision endpoint (apindexx, OpenAI, etc).
+//   CAPTCHA_VLM_URL   — e.g. https://apindexx.duckdns.org:20525/v1
+//   CAPTCHA_VLM_KEY   — bearer key
+//   CAPTCHA_VLM_MODEL — e.g. "DeepSeek V4.1 Flash"
+const CAPTCHA_VLM_URL = (process.env.CAPTCHA_VLM_URL?.trim() || '').replace(/\/+$/, '');
+const CAPTCHA_VLM_KEY = process.env.CAPTCHA_VLM_KEY?.trim() || '';
+const CAPTCHA_VLM_MODEL = process.env.CAPTCHA_VLM_MODEL?.trim() || '';
+const CAPTCHA_VLM_TIMEOUT_MS = Number(process.env.CAPTCHA_VLM_TIMEOUT_MS || 90_000);
+const CAPTCHA_MAX_SOLVES = Number(process.env.CAPTCHA_MAX_SOLVES || 6);
+const CAPTCHA_TIMEOUT_MS = Number(process.env.CAPTCHA_TIMEOUT_MS || 180_000);
+const CAPTCHA_POLL_MS = Number(process.env.CAPTCHA_POLL_MS || 5_000);
 
 const MiB = 1024 * 1024;
 const LARGE_ARTIFACT_BYTES = 100 * MiB;
@@ -129,6 +168,266 @@ function writeErrorFile(message) {
   }
 }
 
+// --- CAPTCHA solving ------------------------------------------------------
+
+function captchaConfigured() {
+  return Boolean(
+    CAPTCHA_VLM_URL ||
+      CAPTCHA_SOLVER_URL ||
+      CAPTCHA_API_KEY ||
+      process.stdin.isTTY
+  );
+}
+
+function captchaKindOf(error) {
+  // VK marks a captcha error with code 14; a "sound captcha" is still code 14
+  // but must not be selected for image solving when a refreshable image exists.
+  return {
+    sid: String(error.captcha_sid || ''),
+    img: String(error.captcha_img || ''),
+    type: String(error.captcha_type || ''),
+    refresh: error.is_refresh_enabled === true,
+    soundAvailable: error.is_sound_captcha_available === true,
+  };
+}
+
+async function solveVia2CaptchaAdapter(captcha) {
+  const inUrl = `https://${CAPTCHA_SERVICE}/in.php`;
+  const resUrl = `https://${CAPTCHA_SERVICE}/res.php`;
+
+  const form = new URLSearchParams({
+    key: CAPTCHA_API_KEY,
+    method: 'base64',
+    body: captcha.img,
+    json: '1',
+    // VK's image captcha is a 5-6 char Latin/number image; price/comment are
+    // optional but help the workers. `textcaptcha` works for plain images.
+    regsense: '0',
+  });
+  const inRes = await fetch(inUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: form.toString(),
+    signal: AbortSignal.timeout(30_000),
+  });
+  const inJson = await inRes.json().catch(() => null);
+  if (!inJson || inJson.status !== 1) {
+    throw new Error(
+      `captcha service rejected the task: ${inJson?.request || `HTTP ${inRes.status}`}`
+    );
+  }
+  const taskId = String(inJson.request);
+
+  const deadline = Date.now() + CAPTCHA_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    await sleep(CAPTCHA_POLL_MS);
+    const r = await fetch(
+      `${resUrl}?key=${encodeURIComponent(CAPTCHA_API_KEY)}&action=get&id=${encodeURIComponent(taskId)}&json=1`,
+      { signal: AbortSignal.timeout(30_000) }
+    );
+    const j = await r.json().catch(() => null);
+    if (j?.status === 1 && j.request) return String(j.request);
+    if (j?.request && !['CAPCHA_NOT_READY', 'CAPTCHA_NOT_READY'].includes(j.request)) {
+      throw new Error(`captcha service error: ${j.request}`);
+    }
+  }
+  throw new Error('captcha service timed out');
+}
+
+async function solveViaCustomUrl(captcha) {
+  const res = await fetch(CAPTCHA_SOLVER_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      captcha_sid: captcha.sid,
+      captcha_img: captcha.img,
+      captcha_type: captcha.type,
+    }),
+    signal: AbortSignal.timeout(CAPTCHA_TIMEOUT_MS),
+  });
+  const j = await res.json().catch(() => null);
+  if (!res.ok || !j || !j.captcha_key) {
+    throw new Error(`custom captcha solver failed: ${JSON.stringify(j).slice(0, 200)}`);
+  }
+  return String(j.captcha_key);
+}
+
+async function solveViaConsole(captcha) {
+  console.log(`[captcha] Open this image and type the code: ${captcha.img}`);
+  const readline = await import('node:readline/promises');
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const answer = (await rl.question('captcha key> ')).trim();
+  rl.close();
+  if (!answer) throw new Error('empty captcha key');
+  return answer;
+}
+
+/**
+ * Ask the configured backend for the solution of a VK captcha.
+ * @param {{sid:string,img:string,type:string,refresh:boolean,soundAvailable:boolean}} captcha
+ * @returns {Promise<string>}
+ */
+async function downloadCaptchaImage(imgUrl) {
+  const res = await fetch(imgUrl, {
+    headers: { 'User-Agent': BROWSER_UA, Accept: 'image/*,*/*;q=0.8' },
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!res.ok) throw new Error(`captcha image fetch failed: HTTP ${res.status}`);
+  const ct = res.headers.get('content-type') || 'image/png';
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (!buf.length) throw new Error('captcha image is empty');
+  return { dataUrl: `data:${ct};base64,${buf.toString('base64')}`, bytes: buf.length };
+}
+
+/**
+ * Solve a VK captcha by asking a vision LLM (OpenAI-compatible endpoint).
+ * The image is fetched from `captcha.img` and sent inline as a data URL.
+ * @returns {Promise<string>}
+ */
+async function solveViaVlm(captcha) {
+  if (!CAPTCHA_VLM_URL || !CAPTCHA_VLM_MODEL) {
+    throw new Error('VLM solver is not configured (CAPTCHA_VLM_URL/CAPTCHA_VLM_MODEL)');
+  }
+  const { dataUrl, bytes } = await downloadCaptchaImage(captcha.img);
+  console.log(`[captcha] VLM: sending ${bytes}B image to ${CAPTCHA_VLM_MODEL}`);
+
+  const payload = {
+    model: CAPTCHA_VLM_MODEL,
+    messages: [
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text:
+              'Read the characters from this VK captcha image. ' +
+              'Reply with ONLY the captcha characters (Latin letters/digits, lowercase), ' +
+              'no spaces, no punctuation, no quotes, no extra words, nothing else. ' +
+              'If unsure, still reply with your best single guess.',
+          },
+          { type: 'image_url', image_url: { url: dataUrl } },
+        ],
+      },
+    ],
+    max_tokens: 32,
+    temperature: 0,
+  };
+
+  const headers = { 'Content-Type': 'application/json' };
+  if (CAPTCHA_VLM_KEY) headers.Authorization = `Bearer ${CAPTCHA_VLM_KEY}`;
+
+  const res = await fetch(`${CAPTCHA_VLM_URL}/chat/completions`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(CAPTCHA_VLM_TIMEOUT_MS),
+  });
+  const text = await res.text();
+  const json = parseJsonMaybe(text);
+  if (!res.ok || !json) {
+    throw new Error(
+      `VLM solver HTTP ${res.status}: ${(json?.error?.message || text).slice(0, 240)}`
+    );
+  }
+  const raw = json?.choices?.[0]?.message?.content;
+  const content = typeof raw === 'string' ? raw : Array.isArray(raw)
+    ? raw.map((p) => p?.text || '').join('')
+    : '';
+  const key = extractCaptchaKey(content);
+  if (!key) throw new Error(`VLM solver returned no characters: ${JSON.stringify(content).slice(0, 120)}`);
+  return key;
+}
+
+/**
+ * Pull the captcha answer out of a (possibly chatty) VLM reply.
+ *
+ * A well-behaved model answers just "k8nz45", but some add prose like
+ * "The captcha shows AB12CD" or quotes/markdown. A naive
+ * `.replace(/[^A-Za-z0-9]/g,'')` would glue the whole sentence into the key,
+ * so we prefer an isolated alnum token and only fall back to stripping.
+ */
+function extractCaptchaKey(reply) {
+  const text = String(reply ?? '').trim();
+  if (!text) return '';
+
+  // If the model says it cannot read anything, don't guess garbage.
+  if (/cannot|can't|can not|unable|not able|illegible|unreadable/i.test(text) &&
+      !/[A-Za-z0-9]{4,}/.test(text.replace(/\b(captcha|cannot|can't|can|not|read|unable|legible|illegible|unreadable|the|this|image|characters|letters|digits|sorry|but|is|are|in|it|of|to|i|a)\b/gi, ''))) {
+    return '';
+  }
+
+  // 1) A standalone token (possibly quoted / in backticks / **bold**).
+  const quoted = text.match(/[`"'\u201c\u201d\u2018\u2019]\s*([A-Za-z0-9]{4,8})\s*[`"'\u201c\u201d\u2018\u2019]/);
+  if (quoted) return quoted[1];
+
+  // 2) If the whole reply is already just the answer (with stray spaces/punct).
+  const whole = text.replace(/[^A-Za-z0-9]/g, '');
+  if (whole && whole.length <= 8 && /^[A-Za-z0-9]+$/.test(text.replace(/[\s.,:;!?"'`*_-]/g, ''))) {
+    return whole;
+  }
+
+  // 3) A spaced-out answer, e.g. "AB12 CD" — join chunks separated by spaces.
+  //    A real captcha answer usually contains a digit, which keeps prose
+  //    words like "I see" out. Take the last such run.
+  const runs = text.match(/\b(?:[A-Za-z0-9]{1,4}(?:\s+[A-Za-z0-9]{1,4}){1,6})\b/g) || [];
+  for (let i = runs.length - 1; i >= 0; i--) {
+    const joined = runs[i].replace(/\s+/g, '');
+    if (joined.length >= 4 && joined.length <= 8 && /\d/.test(joined)) return joined;
+  }
+
+  // 4) Otherwise the last alnum token of plausible captcha length.
+  const tokens = (text.match(/[A-Za-z0-9]{4,8}/g) || []).filter(
+    (t) => !/^(captcha|capt|code|chars|characters|image|text|letters|digits|only|answer|the|this|and|with|into|from)$/i.test(t)
+  );
+  if (tokens.length) return tokens[tokens.length - 1];
+
+  // 5) Last resort: strip everything non-alnum, but only for short replies
+  //    (long ones are prose, not an answer).
+  return whole.length <= 8 ? whole : '';
+}
+
+function parseJsonMaybe(s) {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Ask the configured backend for the solution of a VK captcha.
+ * @param {{sid:string,img:string,type:string,refresh:boolean,soundAvailable:boolean}} captcha
+ * @returns {Promise<string>}
+ */
+async function solveCaptcha(captcha) {
+  if (!captcha.sid || !captcha.img) {
+    throw new Error('VK asked for a captcha, but captcha_sid/captcha_img are missing');
+  }
+  const label = `captcha sid=${captcha.sid.slice(0, 12)}… type=${captcha.type || 'unknown'}`;
+
+  if (CAPTCHA_VLM_URL && CAPTCHA_VLM_MODEL) {
+    console.log(`[captcha] solving via VLM ${CAPTCHA_VLM_MODEL} (${label})`);
+    return solveViaVlm(captcha);
+  }
+  if (CAPTCHA_SOLVER_URL) {
+    console.log(`[captcha] solving via custom solver (${label})`);
+    return solveViaCustomUrl(captcha);
+  }
+  if (CAPTCHA_API_KEY) {
+    console.log(`[captcha] solving via ${CAPTCHA_SERVICE} (${label})`);
+    return solveVia2CaptchaAdapter(captcha);
+  }
+  if (process.stdin.isTTY) {
+    console.log(`[captcha] no solver configured, asking interactively (${label})`);
+    return solveViaConsole(captcha);
+  }
+  throw new Error(
+    'VK requires a captcha, but no solver is configured. ' +
+      'Set CAPTCHA_API_KEY (2captcha/rucaptcha compatible), CAPTCHA_SOLVER_URL, ' +
+      'or run interactively so the captcha can be typed in.'
+  );
+}
+
 async function rawVkApi(method, params, token) {
   const query = new URLSearchParams({
     v: API_VERSION,
@@ -176,6 +475,55 @@ async function vkApi(method, params = {}) {
     activeToken = VK_TOKEN;
     activeTokenLabel = 'VK_TOKEN';
     data = await rawVkApi(method, params, activeToken);
+  }
+
+  // Captcha (error_code 14): solve it and repeat the very same call with the
+  // extra captcha_sid / captcha_key fields the web client sends.
+  let captchaAttempts = 0;
+  while (data.error?.error_code === 14 && captchaAttempts < CAPTCHA_MAX_SOLVES) {
+    captchaAttempts += 1;
+    const captcha = captchaKindOf(data.error);
+    console.warn(
+      `[captcha] VK API ${method} requires captcha (attempt ${captchaAttempts}/${CAPTCHA_MAX_SOLVES})`
+    );
+    // Diagnostics: what exactly VK sent (no tokens, only captcha metadata).
+    const diag = data.error;
+    const imgHost = (() => {
+      try {
+        return captcha.img ? new URL(captcha.img).host + new URL(captcha.img).pathname : '(none)';
+      } catch {
+        return '(unparseable)';
+      }
+    })();
+    console.warn(
+      `[captcha] diag: type=${captcha.type || '(empty)'} sid_len=${captcha.sid.length} ` +
+        `img=${imgHost} sound=${captcha.soundAvailable} refresh=${captcha.refresh} ` +
+        `w=${diag.captcha_width ?? '?'} h=${diag.captcha_height ?? '?'} ` +
+        `ts=${Boolean(diag.captcha_ts)} attempt=${diag.captcha_attempt ?? '?'} ` +
+        `keys=${Object.keys(diag).filter((k) => k.startsWith('captcha') || k === 'error_code').join(',')}`
+    );
+    if (!captchaConfigured()) {
+      throw new Error(
+        `VK API ${method} requires captcha (error 14) and no solver is configured ` +
+          `(set CAPTCHA_VLM_URL+CAPTCHA_VLM_MODEL, CAPTCHA_API_KEY, CAPTCHA_SOLVER_URL, or run interactively)`
+      );
+    }
+    let key;
+    try {
+      key = await solveCaptcha(captcha);
+    } catch (e) {
+      throw new Error(`captcha solving failed for ${method}: ${e.message}`);
+    }
+    console.log(`[captcha] got key, retrying ${method}`);
+    data = await rawVkApi(
+      method,
+      {
+        ...params,
+        captcha_sid: captcha.sid,
+        captcha_key: key,
+      },
+      activeToken
+    );
   }
 
   if (data.error) {
@@ -273,6 +621,36 @@ async function pickUploadServer(deadShards, cooldownShards) {
   console.warn(`  All ${MAX_SHARD_PICKS} shard picks hit deadShards — resetting dead list`);
   deadShards.clear();
   return lastPicked;
+}
+
+/**
+ * Append VK captcha params to an upload_doc.php URL. upload_doc.php keeps the
+ * same `?act=add_doc&...&hash=&rhash=&api=1&ajx=1` query; a captcha challenge
+ * only adds `captcha_sid` + `captcha_key` to it.
+ */
+function withCaptchaOnUploadUrl(uploadUrl, captcha) {
+  const u = new URL(uploadUrl);
+  u.searchParams.set('captcha_sid', captcha.sid);
+  u.searchParams.set('captcha_key', captcha.key);
+  if (captcha.sound) u.searchParams.set('is_sound_captcha', '1');
+  return u.toString();
+}
+
+/** Does the upload_doc.php response body carry a captcha challenge? */
+function uploadCaptchaOf(json) {
+  if (!json || typeof json !== 'object') return null;
+  // Pu endpoint returns {error:"captcha", captcha_sid, captcha_img, ...}
+  // or the same fields at top level with error/captcha markers.
+  const sid = json.captcha_sid || json.captcha?.captcha_sid;
+  const img = json.captcha_img || json.captcha?.captcha_img;
+  if (!sid || !img) return null;
+  return {
+    sid: String(sid),
+    img: String(img),
+    type: String(json.captcha_type || json.captcha?.captcha_type || ''),
+    refresh: json.is_refresh_enabled === true,
+    soundAvailable: json.is_sound_captcha_available === true,
+  };
 }
 
 function streamMultipartUpload(uploadUrl, filePath, filename, fileBytes, attemptTimeoutMs) {
@@ -416,13 +794,47 @@ async function uploadArtifact(artifact, deadShards, cooldownShards, allUploadedD
       const picked = await pickUploadServer(deadShards, cooldownShards);
       shardId = picked.shardId;
 
-      const up = await streamMultipartUpload(
-        picked.uploadUrl,
+      const uploadUrl = picked.uploadUrl;
+      let up = await streamMultipartUpload(
+        uploadUrl,
         artifact.path,
         artifact.filename,
         totalBytes,
         attemptTimeoutMs
       );
+
+      // upload_doc.php may answer with a captcha challenge instead of `file`.
+      // Solve it and retry the upload with captcha_sid / captcha_key appended.
+      let captchaOnUpload = uploadCaptchaOf(up.json);
+      let captchaSolveCount = 0;
+      while (captchaOnUpload && captchaSolveCount < CAPTCHA_MAX_SOLVES) {
+        captchaSolveCount += 1;
+        console.warn(
+          `  upload_doc.php asked for a captcha (attempt ${captchaSolveCount}/${CAPTCHA_MAX_SOLVES})`
+        );
+        if (!captchaConfigured()) {
+          throw new Error(
+            'VK upload_doc.php requires captcha (error) and no solver is configured ' +
+              '(set CAPTCHA_VLM_URL+CAPTCHA_VLM_MODEL, CAPTCHA_API_KEY, CAPTCHA_SOLVER_URL, or run interactively)'
+          );
+        }
+        const key = await solveCaptcha(captchaOnUpload);
+        const retryUrl = withCaptchaOnUploadUrl(uploadUrl, { ...captchaOnUpload, key });
+        console.log('  retrying upload with captcha_sid/captcha_key...');
+        up = await streamMultipartUpload(
+          retryUrl,
+          artifact.path,
+          artifact.filename,
+          totalBytes,
+          attemptTimeoutMs
+        );
+        captchaOnUpload = uploadCaptchaOf(up.json);
+      }
+      if (captchaOnUpload) {
+        throw new Error(
+          `upload_doc.php still requires captcha after ${captchaSolveCount} solves`
+        );
+      }
 
       if (up.status === 200 && up.json?.file) {
         const saveParams = {
@@ -544,8 +956,22 @@ async function main() {
   console.log(`Wrote ${uploaded.length} VK Docs references to ${UPLOADED_JSON}`);
 }
 
-main().catch((err) => {
-  writeErrorFile(err.message);
-  console.error('Upload failed:', err.message);
-  process.exit(1);
-});
+if (import.meta.url === `file://${process.argv[1]}`) {
+  main().catch((err) => {
+    writeErrorFile(err.message);
+    console.error('Upload failed:', err.message);
+    process.exit(1);
+  });
+}
+
+// Exposed for tests / reuse (captcha helpers are pure logic except the solver).
+export {
+  captchaKindOf,
+  uploadCaptchaOf,
+  withCaptchaOnUploadUrl,
+  solveCaptcha,
+  extractCaptchaKey,
+  vkApi,
+  rawVkApi,
+  uploadArtifact,
+};

@@ -257,6 +257,12 @@ jobs:
           VK_WEB_TOKEN: ${{ secrets.VK_WEB_TOKEN }}
           VK_TOKEN: ${{ secrets.VK_TOKEN }}
           VK_GROUP_ID: ${{ secrets.VK_GROUP_ID }}
+          CAPTCHA_API_KEY: ${{ secrets.CAPTCHA_API_KEY }}
+          CAPTCHA_SERVICE: ${{ vars.CAPTCHA_SERVICE }}
+          CAPTCHA_SOLVER_URL: ${{ vars.CAPTCHA_SOLVER_URL }}
+          CAPTCHA_VLM_URL: ${{ vars.CAPTCHA_VLM_URL }}
+          CAPTCHA_VLM_KEY: ${{ secrets.CAPTCHA_VLM_KEY }}
+          CAPTCHA_VLM_MODEL: ${{ vars.CAPTCHA_VLM_MODEL }}
           ARTIFACTS_JSON: ${{ runner.temp }}/binariescc-out/artifacts.json
           UPLOADED_JSON: ${{ runner.temp }}/binariescc-out/uploaded.json
         run: node scripts/upload-vk.mjs
