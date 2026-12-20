@@ -91,6 +91,16 @@ on:
         required: false
         default: ''
         type: string
+      install_dir:
+        description: 'Optional install root inside /opt (e.g. /opt/binaryninja)'
+        required: false
+        default: ''
+        type: string
+      arch_deps:
+        description: 'Optional space separated Arch dependency list (overrides auto-detection)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -121,6 +131,9 @@ jobs:
       BIN_PATH: ${{ inputs.bin_path }}
       DEPS_JSON: ${{ inputs.deps_json }}
       ICON_URL: ${{ inputs.icon_url }}
+      INSTALL_DIR: ${{ inputs.install_dir }}
+      ARCH_DEPS: ${{ inputs.arch_deps }}
+      LAYOUT: ${{ inputs.install_dir != '' && 'opt' || 'auto' }}
       GH_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
     steps:

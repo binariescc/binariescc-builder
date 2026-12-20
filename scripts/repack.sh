@@ -10,6 +10,10 @@ set -euo pipefail
 #   SLUG, NAME, VERSION, ARCH, LICENSE, DESCRIPTION, SOURCE_FILE, OUT_DIR
 # Optional env vars:
 #   BIN_PATH, DEPS_JSON, HOMEPAGE
+#   INSTALL_DIR    install root inside /opt (default: /opt/binariescc/<slug>)
+#   LAYOUT         auto|single|opt  (default: auto; "opt" = always install tree under INSTALL_DIR)
+#   PACKAGE_NAME   override package name (default: SLUG)
+#   ARCH_DEPS      space separated list of arch dependencies (overrides auto-detection)
 
 : "${SLUG:?SLUG is required}"
 : "${NAME:?NAME is required}"
@@ -73,6 +77,9 @@ IS_APPIMAGE=0
 if [[ "$SOURCE_LOWER" == *.appimage ]]; then
   IS_APPIMAGE=1
 fi
+
+ARCH_DEPS_OVERRIDE="${ARCH_DEPS:-}"
+PKGNAME="${PACKAGE_NAME:-$SLUG}"
 
 # ---------------------------------------------------------------------------
 # Map common ELF SONAMEs to Arch Linux package names
@@ -184,6 +191,10 @@ append_content() {
 }
 
 ARCH_DEPS=()
+if [[ -n "$ARCH_DEPS_OVERRIDE" ]]; then
+  read -r -a ARCH_DEPS <<<"$ARCH_DEPS_OVERRIDE"
+fi
+HOOK_STAGE=""
 TARBALL_OUT="$OUT_DIR/${SLUG}-${CLEAN_VER}-${PKG_ARCH}.tar.zst"
 ARCH_OUT="$OUT_DIR/${SLUG}-${ARCH_PKGVER}-${PKGREL}-${PKG_ARCH}.pkg.tar.zst"
 
@@ -287,11 +298,27 @@ else
     PAYLOAD_ROOT="${TOP_ENTRIES[0]}"
   fi
 
-  # Produce normalized .tar.zst if source wasn't already .tar.zst
-  if [[ ! -f "$TARBALL_OUT" ]]; then
-    echo "Normalizing tarball to .tar.zst: $(basename "$TARBALL_OUT")"
-    tar -I 'zstd -T0 -6' -cf "$TARBALL_OUT" -C "$PAYLOAD_ROOT" .
+  # Optional .binariescc/postinstall.sh hook (nFPM scripts) - must be extracted
+  # BEFORE the portable tarball is built, so the hook never ships inside it.
+  HOOK_SRC=""
+  if [[ -f "$PAYLOAD_ROOT/.binariescc/postinstall.sh" ]]; then
+    HOOK_SRC="$PAYLOAD_ROOT/.binariescc/postinstall.sh"
+  elif [[ -f "$PAYLOAD_ROOT/.binariescc/postinstall" ]]; then
+    HOOK_SRC="$PAYLOAD_ROOT/.binariescc/postinstall"
   fi
+  if [[ -n "$HOOK_SRC" ]]; then
+    HOOK_STAGE="$WORK_DIR/hook"
+    mkdir -p "$HOOK_STAGE"
+    cp "$HOOK_SRC" "$HOOK_STAGE/postinstall.sh"
+    chmod +x "$HOOK_STAGE/postinstall.sh"
+    sh -n "$HOOK_STAGE/postinstall.sh" || fail "Invalid POSIX shell syntax in .binariescc/postinstall.sh"
+    find "$PAYLOAD_ROOT" -name '.binariescc' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+    echo "Post-install hook staged from .binariescc/"
+  fi
+
+  # Portable tarball must never be a zip: rebuild it from the unwrapped payload
+  echo "Normalizing tarball to .tar.zst: $(basename "$TARBALL_OUT")"
+  tar -I 'zstd -T0 -6' -cf "$TARBALL_OUT" -C "$PAYLOAD_ROOT" .
 
   # Locate main ELF executable
   MAIN_BIN=""
@@ -349,7 +376,24 @@ else
   SO_COUNT="$(find "$PAYLOAD_ROOT" -type f -name '*.so*' | wc -l | tr -d ' ')"
   BIN_BASENAME="$(basename "$REL_BIN")"
 
-  if [[ "$FILE_COUNT" -le 3 && "$SO_COUNT" -eq 0 ]]; then
+  # Optional install root override (default: /opt/binariescc/<slug>/)
+  if [[ -n "${INSTALL_DIR:-}" ]]; then
+    OPT_DEST="${INSTALL_DIR%/}/"
+  else
+    OPT_DEST="/opt/binariescc/$SLUG/"
+  fi
+
+  # Walk up from the main ELF to detect the bundle root we should ship
+  BUNDLE_ROOT="$PAYLOAD_ROOT"
+  if [[ -n "${INSTALL_DIR:-}" ]]; then
+    BUNDLE_ROOT="$(cd "$PAYLOAD_ROOT" && pwd)"
+  fi
+
+  if [[ -n "${HOOK_STAGE:-}" ]]; then
+    FILE_COUNT="$(find "$PAYLOAD_ROOT" -type f | wc -l | tr -d ' ')"
+  fi
+
+  if [[ "${LAYOUT:-auto}" != "opt" && "$FILE_COUNT" -le 3 && "$SO_COUNT" -eq 0 ]]; then
     echo "Layout: single standalone binary -> /usr/bin/$SLUG"
     append_content "$(jq -n --arg src "$MAIN_BIN" --arg dst "/usr/bin/$SLUG" \
       '{src: $src, dst: $dst, file_info: {mode: 493}}')"
@@ -359,16 +403,18 @@ else
     fi
     mapfile -t ARCH_DEPS < <(detect_arch_deps "$MAIN_BIN" "")
   else
-    echo "Layout: multi-file bundle ($FILE_COUNT files) -> /opt/binariescc/$SLUG/ + symlink /usr/bin/$SLUG"
-    append_content "$(jq -n --arg src "$PAYLOAD_ROOT/" --arg dst "/opt/binariescc/$SLUG/" \
+    echo "Layout: multi-file bundle ($FILE_COUNT files) -> ${OPT_DEST} + symlink /usr/bin/${PKGNAME}"
+    append_content "$(jq -n --arg src "$PAYLOAD_ROOT/" --arg dst "${OPT_DEST}" \
       '{src: $src, dst: $dst, type: "tree"}')"
-    append_content "$(jq -n --arg src "/opt/binariescc/$SLUG/$REL_BIN" --arg dst "/usr/bin/$SLUG" \
+    append_content "$(jq -n --arg src "${OPT_DEST%/}/$REL_BIN" --arg dst "/usr/bin/$SLUG" \
       '{src: $src, dst: $dst, type: "symlink"}')"
     if [[ "$BIN_BASENAME" != "$SLUG" && "$BIN_BASENAME" =~ ^[a-zA-Z0-9._+-]+$ ]]; then
-      append_content "$(jq -n --arg src "/opt/binariescc/$SLUG/$REL_BIN" --arg dst "/usr/bin/$BIN_BASENAME" \
+      append_content "$(jq -n --arg src "${OPT_DEST%/}/$REL_BIN" --arg dst "/usr/bin/$BIN_BASENAME" \
         '{src: $src, dst: $dst, type: "symlink"}')"
     fi
-    mapfile -t ARCH_DEPS < <(detect_arch_deps "$MAIN_BIN" "$PAYLOAD_ROOT")
+    if [[ -z "$ARCH_DEPS_OVERRIDE" ]]; then
+      mapfile -t ARCH_DEPS < <(detect_arch_deps "$MAIN_BIN" "$PAYLOAD_ROOT")
+    fi
   fi
 fi
 
@@ -392,8 +438,10 @@ jq -n \
   --arg homepage "$HOMEPAGE" \
   --argjson contents "$CONTENTS_JSON" \
   --argjson deps "$ARCH_DEPS_JSON" \
+  --arg postinstall "${HOOK_STAGE:-}/postinstall.sh" \
+  --arg pkgname "$PKGNAME" \
   '{
-    name: $name,
+    name: $pkgname,
     arch: $arch,
     platform: "linux",
     version: $version,
@@ -407,7 +455,8 @@ jq -n \
     archlinux: {
       packager: $packager
     },
-    contents: $contents
+    contents: $contents,
+    scripts: (if ($postinstall != "/postinstall.sh") then {postinstall: $postinstall} else empty end)
   }' > "$NFPM_CONFIG"
 
 echo "Generated nFPM config (pkgrel=${PKGREL}, depends: ${ARCH_DEPS[*]:-none})"
