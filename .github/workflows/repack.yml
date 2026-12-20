@@ -92,7 +92,7 @@ on:
         default: ''
         type: string
       install_dir:
-        description: 'Optional install root inside /opt (e.g. /opt/binaryninja)'
+        description: 'Optional install root under /opt (e.g. /opt/my-app)'
         required: false
         default: ''
         type: string
