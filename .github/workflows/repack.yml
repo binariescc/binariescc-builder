@@ -169,7 +169,7 @@ jobs:
         run: |
           set -euo pipefail
           MISSING=()
-          for pair in "readelf:binutils" "zstd:zstd" "xz:xz-utils" "jq:jq" "file:file" "unzip:unzip" "curl:curl" "tar:tar" "gpg:gnupg"; do
+          for pair in "readelf:binutils" "zstd:zstd" "xz:xz-utils" "jq:jq" "file:file" "unzip:unzip" "curl:curl" "tar:tar" "gpg:gnupg" "rsync:rsync" "sftp:openssh-client"; do
             cmd="${pair%%:*}"
             pkg="${pair#*:}"
             command -v "$cmd" >/dev/null 2>&1 || MISSING+=("$pkg")
@@ -251,8 +251,20 @@ jobs:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
         run: bash scripts/repack.sh
 
-      - name: Upload artifacts to VK Docs (web2)
-        id: upload
+      - name: Upload artifacts to SourceForge FRS (primary)
+        id: upload_sf
+        continue-on-error: true
+        env:
+          SF_USERNAME: ${{ secrets.SF_USERNAME }}
+          SF_PROJECT: ${{ secrets.SF_PROJECT }}
+          SF_SSH_KEY: ${{ secrets.SF_SSH_KEY }}
+          ARTIFACTS_JSON: ${{ runner.temp }}/binariescc-out/artifacts.json
+          UPLOADED_JSON: ${{ runner.temp }}/binariescc-out/uploaded.json
+        run: node scripts/upload-sf.mjs
+
+      - name: Upload artifacts to VK Docs (fallback)
+        id: upload_vk
+        if: success() && steps.upload_sf.outcome != 'success'
         env:
           VK_WEB_TOKEN: ${{ secrets.VK_WEB_TOKEN }}
           VK_TOKEN: ${{ secrets.VK_TOKEN }}
@@ -302,10 +314,11 @@ jobs:
           UPLOADED_JSON: ${{ runner.temp }}/binariescc-out/uploaded.json
           DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
           REPACK_OUTCOME: ${{ steps.repack.outcome }}
-          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+          UPLOAD_SF_OUTCOME: ${{ steps.upload_sf.outcome }}
+          UPLOAD_VK_OUTCOME: ${{ steps.upload_vk.outcome }}
         run: |
           set -euo pipefail
-          if [[ "$UPLOAD_OUTCOME" == "success" ]]; then
+          if [[ "$UPLOAD_SF_OUTCOME" == "success" || "$UPLOAD_VK_OUTCOME" == "success" ]]; then
             export BUILD_STATUS="success"
             export ERROR_MESSAGE=""
           else
@@ -321,7 +334,7 @@ jobs:
             elif [[ "$REPACK_OUTCOME" != "success" ]]; then
               export ERROR_MESSAGE="Repack failed (${REPACK_OUTCOME})"
             else
-              export ERROR_MESSAGE="VK Docs upload failed (${UPLOAD_OUTCOME})"
+              export ERROR_MESSAGE="Artifact upload failed (sf=${UPLOAD_SF_OUTCOME}, vk=${UPLOAD_VK_OUTCOME})"
             fi
           fi
           node scripts/notify-webhook.mjs
