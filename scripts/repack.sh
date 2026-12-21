@@ -497,6 +497,45 @@ echo "Generated nFPM config (pkgrel=${PKGREL}, depends: ${ARCH_DEPS[*]:-none})"
 nfpm package --config "$NFPM_CONFIG" --packager archlinux --target "$ARCH_OUT"
 
 # ---------------------------------------------------------------------------
+# Arch pacman calls post_upgrade (not post_install) on -S over an existing
+# package. nFPM only emits post_install, so mirror it into post_upgrade in the
+# emitted .INSTALL script to keep hooks (keygen, desktop entry) firing on
+# reinstall/upgrade as well.
+# ---------------------------------------------------------------------------
+if tar --zstd -tf "$ARCH_OUT" .INSTALL >/dev/null 2>&1; then
+  INSTALL_TMP="$(mktemp -d "${WORK_DIR:-${TMPDIR:-/tmp}}/install-hook.XXXXXX")"
+  tar --zstd -xf "$ARCH_OUT" -C "$INSTALL_TMP" .INSTALL 2>/dev/null || true
+  if [[ -f "$INSTALL_TMP/.INSTALL" ]] && grep -q '^function post_install()' "$INSTALL_TMP/.INSTALL" \
+     && ! grep -q '^function post_upgrade()' "$INSTALL_TMP/.INSTALL"; then
+    awk '
+      /^function post_install\(\) \{/ { in_block = 1; block = "" }
+      in_block {
+        block = block $0 "\n"
+      }
+      in_block && /^\}$/ {
+        printf "%s", block
+        copy = block
+        sub(/^function post_install\(\) \{/, "function post_upgrade() {", copy)
+        printf "%s", copy
+        in_block = 0
+        next
+      }
+      !in_block { print }
+    ' "$INSTALL_TMP/.INSTALL" > "$INSTALL_TMP/.INSTALL.new"
+    mv "$INSTALL_TMP/.INSTALL.new" "$INSTALL_TMP/.INSTALL"
+
+    # tar cannot append to a zstd-compressed archive: unpack, replace the file, repack.
+    REWRAP_DIR="$INSTALL_TMP/rewrap"
+    mkdir -p "$REWRAP_DIR"
+    tar --zstd -xf "$ARCH_OUT" -C "$REWRAP_DIR"
+    cp -f "$INSTALL_TMP/.INSTALL" "$REWRAP_DIR/.INSTALL"
+    tar --zstd -cf "$ARCH_OUT" -C "$REWRAP_DIR" --transform 's,^\./,,' .
+    echo "Mirrored post_install into post_upgrade in .INSTALL"
+  fi
+  rm -rf "$INSTALL_TMP"
+fi
+
+# ---------------------------------------------------------------------------
 # Build deb / rpm / apk from the same nfpm.yaml (hooks mapped per packager)
 # ---------------------------------------------------------------------------
 EXTRA_NFPM_FILES=()
