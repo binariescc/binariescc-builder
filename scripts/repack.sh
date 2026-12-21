@@ -483,6 +483,26 @@ echo "Generated nFPM config (pkgrel=${PKGREL}, depends: ${ARCH_DEPS[*]:-none})"
 nfpm package --config "$NFPM_CONFIG" --packager archlinux --target "$ARCH_OUT"
 
 # ---------------------------------------------------------------------------
+# Build deb / rpm / apk from the same nfpm.yaml (hooks mapped per packager)
+# ---------------------------------------------------------------------------
+EXTRA_NFPM_FILES=()
+if [[ "${BUILD_ALL_FORMATS:-0}" == "1" ]]; then
+  EXTRA_DIR="$OUT_DIR"
+  # deb + rpm only: apk is not a supported format in the binaries.cc D1 schema
+  for PACKAGER in deb rpm; do
+    EXT="$PACKAGER"
+    TARGET="$EXTRA_DIR/${SLUG}-${ARCH_PKGVER}-${PKGREL}-${PKG_ARCH}.${EXT}"
+    echo "Building ${PACKAGER} package -> $(basename "$TARGET")"
+    if nfpm package --config "$NFPM_CONFIG" --packager "$PACKAGER" --target "$TARGET"; then
+      EXTRA_NFPM_FILES+=("${PACKAGER}:${TARGET}")
+    else
+      echo "WARNING: nfpm failed for packager ${PACKAGER}; skipping" >&2
+      rm -f "$TARGET"
+    fi
+  done
+fi
+
+# ---------------------------------------------------------------------------
 # Extract exact pacman repo metadata from generated .pkg.tar.zst (.PKGINFO + files)
 # ---------------------------------------------------------------------------
 PKGINFO_RAW="$(tar --zstd -xOf "$ARCH_OUT" .PKGINFO)"
@@ -596,6 +616,43 @@ jq -n \
       pgp_sig_b64: (if ($pgp_sig_b64 | length) > 0 then $pgp_sig_b64 else null end)
     }
   ]' > "$OUT_DIR/artifacts.json"
+
+if [[ "${#EXTRA_NFPM_FILES[@]}" -gt 0 ]]; then
+  ARTIFACTS_TMP="$WORK_DIR/artifacts.json"
+  cp "$OUT_DIR/artifacts.json" "$ARTIFACTS_TMP"
+  for PAIR in "${EXTRA_NFPM_FILES[@]}"; do
+    FMT="${PAIR%%:*}"
+    FPATH="${PAIR#*:}"
+    [[ -f "$FPATH" ]] || continue
+    FSIZE="$(stat -c %s "$FPATH")"
+    FSHA="$(sha256sum "$FPATH" | awk '{print $1}')"
+    jq --arg fmt "$FMT" \
+       --arg fn "$(basename "$FPATH")" \
+       --arg fp "$FPATH" \
+       --arg sha "$FSHA" \
+       --argjson size "$FSIZE" \
+       --arg arch "$PKG_ARCH" \
+       --argjson pkgrel "$PKGREL" \
+       --arg packager "$PKG_PACKAGER" \
+       '. + [{
+          format: $fmt,
+          arch: $arch,
+          filename: $fn,
+          pkgrel: $pkgrel,
+          path: $fp,
+          size_bytes: $size,
+          installed_size: 0,
+          build_date: 0,
+          packager: $packager,
+          depends: [],
+          files: [],
+          sha256: $sha,
+          pgp_sig_b64: null
+        }]' "$ARTIFACTS_TMP" > "$OUT_DIR/artifacts.json"
+    cp "$OUT_DIR/artifacts.json" "$ARTIFACTS_TMP"
+    echo "  ${FMT}: $(basename "$FPATH") (${FSIZE} bytes, sha256=${FSHA:0:16}...)"
+  done
+fi
 
 echo "Repack complete:"
 echo "  tarball: $(basename "$TARBALL_OUT") (${TARBALL_SIZE} bytes, sha256=${TARBALL_SHA:0:16}...)"

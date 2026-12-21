@@ -531,8 +531,12 @@ async function main() {
 
   try {
     for (let idx = 0; idx < artifacts.length; idx++) {
-      if (idx > 0) {
-        const prevBytes = uploaded[idx - 1]?.size_bytes ?? 0;
+      if (!ALLOWED_VK_FORMATS.has(artifacts[idx].format)) {
+        console.log(`Skipping [${artifacts[idx].format}] ${artifacts[idx].filename}: VK Docs fallback supports only tarball/arch`);
+        continue;
+      }
+      if (uploaded.length > 0) {
+        const prevBytes = uploaded[uploaded.length - 1]?.size_bytes ?? 0;
         const pauseMs =
           prevBytes >= LARGE_ARTIFACT_BYTES
             ? LARGE_INTER_ARTIFACT_DELAY_MS
@@ -552,6 +556,9 @@ async function main() {
     throw err;
   }
 
+  if (uploaded.length === 0) {
+    throw new Error('No VK-Docs-supported artifacts to upload (only tarball/arch are supported)');
+  }
   fs.mkdirSync(path.dirname(UPLOADED_JSON), { recursive: true });
   fs.writeFileSync(UPLOADED_JSON, `${JSON.stringify(uploaded, null, 2)}\n`, 'utf8');
   console.log(`Wrote ${uploaded.length} VK Docs references to ${UPLOADED_JSON}`);

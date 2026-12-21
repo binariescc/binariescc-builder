@@ -17,6 +17,7 @@ const BUILD_STATUS = process.env.BUILD_STATUS?.trim() || 'failed';
 const GH_RUN_URL = process.env.GH_RUN_URL?.trim() || null;
 const ERROR_MESSAGE = process.env.ERROR_MESSAGE?.trim() || null;
 const UPLOADED_JSON = process.env.UPLOADED_JSON || 'out/uploaded.json';
+const HF_UPLOADED_JSON = process.env.HF_UPLOADED_JSON?.trim() || '';
 
 const WEBHOOK_OPTIONAL = process.env.WEBHOOK_OPTIONAL === '1';
 
@@ -47,15 +48,36 @@ function buildPayload() {
     return base;
   }
 
-  if (!fs.existsSync(UPLOADED_JSON)) {
+  const hfArtifacts = [];
+  if (HF_UPLOADED_JSON && fs.existsSync(HF_UPLOADED_JSON)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(HF_UPLOADED_JSON, 'utf8'));
+      if (Array.isArray(parsed)) hfArtifacts.push(...parsed);
+    } catch (err) {
+      console.warn(`Warning: could not parse ${HF_UPLOADED_JSON}: ${err.message}`);
+    }
+  }
+
+  const hasPrimary = fs.existsSync(UPLOADED_JSON);
+  const artifacts = hasPrimary
+    ? JSON.parse(fs.readFileSync(UPLOADED_JSON, 'utf8'))
+    : hfArtifacts;
+
+  if (!Array.isArray(artifacts) || artifacts.length === 0) {
     return {
       ...base,
       status: 'failed',
-      error_message: `Expected ${UPLOADED_JSON} missing after build`,
+      error_message: `Expected ${UPLOADED_JSON} or ${HF_UPLOADED_JSON} after build`,
     };
   }
 
-  const artifacts = JSON.parse(fs.readFileSync(UPLOADED_JSON, 'utf8'));
+  const hfMirrors = hfArtifacts
+    .filter((a) => a?.mirror_url)
+    .map((a) => ({
+      label: 'Hugging Face',
+      region: 'Global CDN',
+      url: a.mirror_url,
+    }));
   const archRaw = (process.env.ARCH || 'x86_64')
     .split(',')
     .map((s) => s.trim())
@@ -75,6 +97,7 @@ function buildPayload() {
       arch: archRaw.length > 0 ? archRaw : ['x86_64'],
       libc: process.env.LIBC?.trim() || 'glibc',
       icon_url: process.env.ICON_URL?.trim() || undefined,
+      ...(hfMirrors.length > 0 ? { mirrors: hfMirrors } : {}),
     },
     artifacts,
   };

@@ -262,6 +262,7 @@ jobs:
         env:
           SOURCE_FILE: ${{ steps.download.outputs.source_file }}
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          BUILD_ALL_FORMATS: '1'
         run: bash scripts/repack.sh
 
       - name: Upload artifacts to SourceForge FRS (primary)
@@ -285,6 +286,16 @@ jobs:
           ARTIFACTS_JSON: ${{ runner.temp }}/binariescc-out/artifacts.json
           UPLOADED_JSON: ${{ runner.temp }}/binariescc-out/uploaded.json
         run: node scripts/upload-vk.mjs
+
+      - name: Mirror artifacts to Hugging Face Hub (always)
+        id: upload_hf
+        continue-on-error: true
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_DATASET: binariescc/binaries
+          ARTIFACTS_JSON: ${{ runner.temp }}/binariescc-out/artifacts.json
+          HF_UPLOADED_JSON: ${{ runner.temp }}/binariescc-out/hf-uploaded.json
+        run: node scripts/upload-hf.mjs
 
       - name: Cleanup temporary file from Google Drive
         if: always() && inputs.source_type == 'gdrive'
@@ -319,13 +330,15 @@ jobs:
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           UPLOADED_JSON: ${{ runner.temp }}/binariescc-out/uploaded.json
+          HF_UPLOADED_JSON: ${{ runner.temp }}/binariescc-out/hf-uploaded.json
           DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
           REPACK_OUTCOME: ${{ steps.repack.outcome }}
           UPLOAD_SF_OUTCOME: ${{ steps.upload_sf.outcome }}
           UPLOAD_VK_OUTCOME: ${{ steps.upload_vk.outcome }}
+          UPLOAD_HF_OUTCOME: ${{ steps.upload_hf.outcome }}
         run: |
           set -euo pipefail
-          if [[ "$UPLOAD_SF_OUTCOME" == "success" || "$UPLOAD_VK_OUTCOME" == "success" ]]; then
+          if [[ "$UPLOAD_SF_OUTCOME" == "success" || "$UPLOAD_VK_OUTCOME" == "success" || "$UPLOAD_HF_OUTCOME" == "success" ]]; then
             export BUILD_STATUS="success"
             export ERROR_MESSAGE=""
           else
@@ -341,7 +354,7 @@ jobs:
             elif [[ "$REPACK_OUTCOME" != "success" ]]; then
               export ERROR_MESSAGE="Repack failed (${REPACK_OUTCOME})"
             else
-              export ERROR_MESSAGE="Artifact upload failed (sf=${UPLOAD_SF_OUTCOME}, vk=${UPLOAD_VK_OUTCOME})"
+              export ERROR_MESSAGE="Artifact upload failed (sf=${UPLOAD_SF_OUTCOME}, vk=${UPLOAD_VK_OUTCOME}, hf=${UPLOAD_HF_OUTCOME})"
             fi
           fi
           node scripts/notify-webhook.mjs
