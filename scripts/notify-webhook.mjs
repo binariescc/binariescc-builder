@@ -71,13 +71,24 @@ function buildPayload() {
     };
   }
 
-  const hfMirrors = hfArtifacts
-    .filter((a) => a?.mirror_url)
-    .map((a) => ({
-      label: 'Hugging Face',
-      region: 'Global CDN',
-      url: a.mirror_url,
-    }));
+  // Merge primary artifacts (from SF/VK) with any extra formats only HF could
+  // accept (deb/rpm). Primary wins on format collision.
+  const mergedArtifacts = [...artifacts];
+  const seenFormats = new Set(mergedArtifacts.map((a) => a?.format));
+  for (const hfArt of hfArtifacts) {
+    if (!hfArt?.format || !hfArt?.mirror_url || seenFormats.has(hfArt.format)) continue;
+    seenFormats.add(hfArt.format);
+    mergedArtifacts.push(hfArt);
+  }
+
+  // One HF mirror entry pointing at the primary (tarball) artifact so the UI
+  // does not show four identical "Hugging Face" rows.
+  const hfPrimary =
+    hfArtifacts.find((a) => a?.format === 'tarball' && a?.mirror_url) ||
+    hfArtifacts.find((a) => a?.mirror_url);
+  const hfMirrors = hfPrimary
+    ? [{ label: 'Hugging Face', region: 'Global CDN', url: hfPrimary.mirror_url }]
+    : [];
   const archRaw = (process.env.ARCH || 'x86_64')
     .split(',')
     .map((s) => s.trim())
@@ -99,7 +110,7 @@ function buildPayload() {
       icon_url: process.env.ICON_URL?.trim() || undefined,
       ...(hfMirrors.length > 0 ? { mirrors: hfMirrors } : {}),
     },
-    artifacts,
+    artifacts: mergedArtifacts,
   };
 }
 
