@@ -279,6 +279,7 @@ jobs:
       - name: Upload artifacts to VK Docs (fallback)
         id: upload_vk
         if: success() && steps.upload_sf.outcome != 'success'
+        continue-on-error: true
         env:
           VK_WEB_TOKEN: ${{ secrets.VK_WEB_TOKEN }}
           VK_TOKEN: ${{ secrets.VK_TOKEN }}
@@ -289,6 +290,7 @@ jobs:
 
       - name: Mirror artifacts to Hugging Face Hub (always)
         id: upload_hf
+        if: always() && steps.repack.outcome == 'success'
         continue-on-error: true
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -298,7 +300,7 @@ jobs:
         run: node scripts/upload-hf.mjs
 
       - name: Cleanup temporary file from Google Drive
-        if: always() && inputs.source_type == 'gdrive'
+        if: always() && inputs.source_type == 'gdrive' && steps.repack.outcome == 'success' && (steps.upload_sf.outcome == 'success' || steps.upload_vk.outcome == 'success' || steps.upload_hf.outcome == 'success')
         env:
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
