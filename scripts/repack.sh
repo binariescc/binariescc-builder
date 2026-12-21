@@ -2,9 +2,10 @@
 set -euo pipefail
 
 # Repacks a Linux AppImage, tarball (.tar.gz/.tar.xz/.tar.zst/.tbz/.zip), or raw ELF
-# into two clean native VK-Docs-compatible artifacts:
+# into clean native Linux artifacts:
 #   1. tarball (.tar.zst)
-#   2. arch    (.pkg.tar.zst via nFPM)
+#   2. arch    (.pkg.tar.zst via nFPM + detached Ed25519 GPG signature)
+#   3. deb/rpm (when BUILD_ALL_FORMATS=1, using per-packager nFPM overrides)
 #
 # Required env vars:
 #   SLUG, NAME, VERSION, ARCH, LICENSE, DESCRIPTION, SOURCE_FILE, OUT_DIR
@@ -644,6 +645,7 @@ if [[ "${#EXTRA_NFPM_FILES[@]}" -gt 0 ]]; then
        --arg fp "$FPATH" \
        --arg sha "$FSHA" \
        --argjson size "$FSIZE" \
+       --argjson build_date "$BUILD_DATE" \
        --arg arch "$PKG_ARCH" \
        --argjson pkgrel "$PKGREL" \
        --arg packager "$PKG_PACKAGER" \
@@ -655,7 +657,7 @@ if [[ "${#EXTRA_NFPM_FILES[@]}" -gt 0 ]]; then
           path: $fp,
           size_bytes: $size,
           installed_size: 0,
-          build_date: 0,
+          build_date: $build_date,
           packager: $packager,
           depends: [],
           files: [],

@@ -300,7 +300,7 @@ jobs:
         run: node scripts/upload-hf.mjs
 
       - name: Cleanup temporary file from Google Drive
-        if: always() && inputs.source_type == 'gdrive' && steps.repack.outcome == 'success' && (steps.upload_sf.outcome == 'success' || steps.upload_vk.outcome == 'success' || steps.upload_hf.outcome == 'success')
+        if: always() && inputs.source_type == 'gdrive'
         env:
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}

@@ -7,6 +7,7 @@
 import crypto from 'node:crypto';
 import dns from 'node:dns';
 import fs from 'node:fs';
+import { pathToFileURL } from 'node:url';
 
 dns.setDefaultResultOrder('ipv4first');
 
@@ -21,17 +22,45 @@ const HF_UPLOADED_JSON = process.env.HF_UPLOADED_JSON?.trim() || '';
 
 const WEBHOOK_OPTIONAL = process.env.WEBHOOK_OPTIONAL === '1';
 
-if (!WEBHOOK_URL || !WEBHOOK_SECRET) {
-  if (WEBHOOK_OPTIONAL) {
-    console.log('Webhook secrets not configured — skipping optional notification');
-    process.exit(0);
+export function mergeArtifactsAndMirrors(primaryArtifacts, hfArtifacts) {
+  const hfByFormat = new Map();
+  for (const hfArt of hfArtifacts) {
+    if (hfArt?.format && hfArt?.mirror_url) {
+      hfByFormat.set(hfArt.format, hfArt);
+    }
   }
-  console.error('ERROR: WEBHOOK_URL and WEBHOOK_SECRET are required');
-  process.exit(1);
-}
-if (!JOB_ID) {
-  console.error('ERROR: JOB_ID is required');
-  process.exit(1);
+
+  const baseList =
+    Array.isArray(primaryArtifacts) && primaryArtifacts.length > 0
+      ? primaryArtifacts
+      : hfArtifacts;
+
+  const mergedArtifacts = baseList.map((art) => {
+    if (!art || typeof art !== 'object') return art;
+    if (!art.mirror_url && art.format) {
+      const hfArt = hfByFormat.get(art.format);
+      if (hfArt?.mirror_url) {
+        return { ...art, mirror_url: hfArt.mirror_url };
+      }
+    }
+    return art;
+  });
+
+  const seenFormats = new Set(mergedArtifacts.map((a) => a?.format));
+  for (const hfArt of hfArtifacts) {
+    if (!hfArt?.format || !hfArt?.mirror_url || seenFormats.has(hfArt.format)) continue;
+    seenFormats.add(hfArt.format);
+    mergedArtifacts.push(hfArt);
+  }
+
+  const hfPrimary =
+    hfArtifacts.find((a) => a?.format === 'tarball' && a?.mirror_url) ||
+    hfArtifacts.find((a) => a?.mirror_url);
+  const hfMirrors = hfPrimary
+    ? [{ label: 'Hugging Face Hub', region: 'Global CDN', url: hfPrimary.mirror_url }]
+    : [];
+
+  return { mergedArtifacts, hfMirrors };
 }
 
 function buildPayload() {
@@ -58,12 +87,16 @@ function buildPayload() {
     }
   }
 
-  const hasPrimary = fs.existsSync(UPLOADED_JSON);
-  const artifacts = hasPrimary
+  const primaryArtifacts = fs.existsSync(UPLOADED_JSON)
     ? JSON.parse(fs.readFileSync(UPLOADED_JSON, 'utf8'))
-    : hfArtifacts;
+    : [];
 
-  if (!Array.isArray(artifacts) || artifacts.length === 0) {
+  const { mergedArtifacts, hfMirrors } = mergeArtifactsAndMirrors(
+    primaryArtifacts,
+    hfArtifacts
+  );
+
+  if (!Array.isArray(mergedArtifacts) || mergedArtifacts.length === 0) {
     return {
       ...base,
       status: 'failed',
@@ -71,42 +104,6 @@ function buildPayload() {
     };
   }
 
-  // Merge primary artifacts (from SF/VK) with HF mirror URLs and HF-only formats (deb/rpm).
-  // When primary came from VK Docs (mirror_url=null), attach HF mirror_url so /dl and pacman
-  // serve via HF global CDN first while keeping vk_doc as automatic fallback.
-  const hfByFormat = new Map();
-  for (const hfArt of hfArtifacts) {
-    if (hfArt?.format && hfArt?.mirror_url) {
-      hfByFormat.set(hfArt.format, hfArt);
-    }
-  }
-
-  const mergedArtifacts = artifacts.map((art) => {
-    if (!art || typeof art !== 'object') return art;
-    if (!art.mirror_url && art.format) {
-      const hfArt = hfByFormat.get(art.format);
-      if (hfArt?.mirror_url) {
-        return { ...art, mirror_url: hfArt.mirror_url };
-      }
-    }
-    return art;
-  });
-
-  const seenFormats = new Set(mergedArtifacts.map((a) => a?.format));
-  for (const hfArt of hfArtifacts) {
-    if (!hfArt?.format || !hfArt?.mirror_url || seenFormats.has(hfArt.format)) continue;
-    seenFormats.add(hfArt.format);
-    mergedArtifacts.push(hfArt);
-  }
-
-  // One HF mirror entry pointing at the primary (tarball) artifact so the UI
-  // shows Hugging Face alongside the primary mirror (deduped in webhook.ts).
-  const hfPrimary =
-    hfArtifacts.find((a) => a?.format === 'tarball' && a?.mirror_url) ||
-    hfArtifacts.find((a) => a?.mirror_url);
-  const hfMirrors = hfPrimary
-    ? [{ label: 'Hugging Face Hub', region: 'Global CDN', url: hfPrimary.mirror_url }]
-    : [];
   const archRaw = (process.env.ARCH || 'x86_64')
     .split(',')
     .map((s) => s.trim())
@@ -132,7 +129,7 @@ function buildPayload() {
   };
 }
 
-function signBody(secret, rawBody) {
+export function signBody(secret, rawBody) {
   const digest = crypto.createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex');
   return `sha256=${digest}`;
 }
@@ -178,7 +175,25 @@ async function main() {
   throw lastErr || new Error('Webhook delivery failed');
 }
 
-main().catch((err) => {
-  console.error('Fatal webhook error:', err.message);
-  process.exit(1);
-});
+const isDirectRun =
+  process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isDirectRun) {
+  if (!WEBHOOK_URL || !WEBHOOK_SECRET) {
+    if (WEBHOOK_OPTIONAL) {
+      console.log('Webhook secrets not configured — skipping optional notification');
+      process.exit(0);
+    }
+    console.error('ERROR: WEBHOOK_URL and WEBHOOK_SECRET are required');
+    process.exit(1);
+  }
+  if (!JOB_ID) {
+    console.error('ERROR: JOB_ID is required');
+    process.exit(1);
+  }
+
+  main().catch((err) => {
+    console.error('Fatal webhook error:', err.message);
+    process.exit(1);
+  });
+}
