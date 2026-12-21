@@ -202,13 +202,24 @@ async function commitNdjson(lines, summary) {
   throw lastErr;
 }
 
+function readSample(filePath, maxBytes = 64) {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.alloc(maxBytes);
+    const bytes = fs.readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, bytes).toString('base64');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 async function uploadOne(artifact, remotePath, stat, sha256) {
   const pre = await preupload([
     {
       path: remotePath,
       size: stat.size,
       sha256,
-      sample: fs.readFileSync(artifact.path).subarray(0, 64).toString('base64'),
+      sample: readSample(artifact.path),
     },
   ]);
   const mode = pre.get(remotePath)?.uploadMode || (stat.size >= BASE64_COMMIT_LIMIT ? 'lfs' : 'regular');
