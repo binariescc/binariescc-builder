@@ -162,7 +162,12 @@ async function putS3(href, headers, filePath, size) {
       return;
     } catch (err) {
       lastErr = err;
-      if (attempt === MAX_RETRIES) break;
+      const retryable =
+        err.retryable === true ||
+        err.status === undefined ||
+        err.status === 429 ||
+        err.status >= 500;
+      if (!retryable || attempt === MAX_RETRIES) break;
       await sleep(RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)]);
     }
   }
@@ -195,14 +200,19 @@ async function commitNdjson(lines, summary) {
       return text ? JSON.parse(text) : {};
     } catch (err) {
       lastErr = err;
-      if (attempt === MAX_RETRIES) break;
+      const retryable =
+        err.retryable === true ||
+        err.status === undefined ||
+        err.status === 429 ||
+        err.status >= 500;
+      if (!retryable || attempt === MAX_RETRIES) break;
       await sleep(RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)]);
     }
   }
   throw lastErr;
 }
 
-function readSample(filePath, maxBytes = 64) {
+function readSample(filePath, maxBytes = 512) {
   const fd = fs.openSync(filePath, 'r');
   try {
     const buf = Buffer.alloc(maxBytes);
@@ -213,13 +223,13 @@ function readSample(filePath, maxBytes = 64) {
   }
 }
 
-async function uploadOne(artifact, remotePath, stat, sha256) {
+async function uploadOne(localPath, remotePath, stat, sha256) {
   const pre = await preupload([
     {
       path: remotePath,
       size: stat.size,
       sha256,
-      sample: readSample(artifact.path),
+      sample: readSample(localPath),
     },
   ]);
   const mode = pre.get(remotePath)?.uploadMode || (stat.size >= BASE64_COMMIT_LIMIT ? 'lfs' : 'regular');
@@ -227,8 +237,13 @@ async function uploadOne(artifact, remotePath, stat, sha256) {
   if (mode === 'lfs') {
     const [obj] = await lfsBatch([{ oid: sha256, size: stat.size }]);
     if (!obj) throw new Error(`HF LFS batch returned no object for ${remotePath}`);
+    if (obj.error) {
+      throw new Error(
+        `HF LFS batch error ${obj.error.code ?? ''}: ${obj.error.message || 'rejected'}`
+      );
+    }
     if (obj.actions?.upload?.href) {
-      await putS3(obj.actions.upload.href, obj.actions.upload.header || {}, artifact.path, stat.size);
+      await putS3(obj.actions.upload.href, obj.actions.upload.header || {}, localPath, stat.size);
     }
     await commitNdjson(
       [{
@@ -238,7 +253,7 @@ async function uploadOne(artifact, remotePath, stat, sha256) {
       `upload ${remotePath}`
     );
   } else {
-    const content = fs.readFileSync(artifact.path).toString('base64');
+    const content = fs.readFileSync(localPath).toString('base64');
     await commitNdjson(
       [{
         key: 'file',
@@ -295,9 +310,10 @@ async function main() {
     const remotePath = `${slugDir}/${versionDir}/${filename}`;
 
     console.log(`Uploading [${artifact.format}] ${filename} (${(stat.size / (1024 * 1024)).toFixed(2)} MiB) -> ${remotePath}`);
-    await uploadOne(artifact, remotePath, stat, sha256);
+    await uploadOne(localPath, remotePath, stat, sha256);
 
-    const mirrorUrl = `${HUB}/datasets/${HF_DATASET}/resolve/${HF_REVISION}/${remotePath}`;
+    const encodedPath = [slugDir, versionDir, filename].map(encodeURIComponent).join('/');
+    const mirrorUrl = `${HUB}/datasets/${HF_DATASET}/resolve/${HF_REVISION}/${encodedPath}`;
     const verified = await verifyDirectUrl(mirrorUrl);
     if (!verified) {
       console.warn(`Direct URL not yet resolved (propagation lag): ${mirrorUrl}`);

@@ -290,7 +290,7 @@ jobs:
 
       - name: Mirror artifacts to Hugging Face Hub (always)
         id: upload_hf
-        if: always() && steps.repack.outcome == 'success'
+        if: "!cancelled() && steps.repack.outcome == 'success'"
         continue-on-error: true
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}

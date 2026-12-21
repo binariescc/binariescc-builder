@@ -71,9 +71,27 @@ function buildPayload() {
     };
   }
 
-  // Merge primary artifacts (from SF/VK) with any extra formats only HF could
-  // accept (deb/rpm). Primary wins on format collision.
-  const mergedArtifacts = [...artifacts];
+  // Merge primary artifacts (from SF/VK) with HF mirror URLs and HF-only formats (deb/rpm).
+  // When primary came from VK Docs (mirror_url=null), attach HF mirror_url so /dl and pacman
+  // serve via HF global CDN first while keeping vk_doc as automatic fallback.
+  const hfByFormat = new Map();
+  for (const hfArt of hfArtifacts) {
+    if (hfArt?.format && hfArt?.mirror_url) {
+      hfByFormat.set(hfArt.format, hfArt);
+    }
+  }
+
+  const mergedArtifacts = artifacts.map((art) => {
+    if (!art || typeof art !== 'object') return art;
+    if (!art.mirror_url && art.format) {
+      const hfArt = hfByFormat.get(art.format);
+      if (hfArt?.mirror_url) {
+        return { ...art, mirror_url: hfArt.mirror_url };
+      }
+    }
+    return art;
+  });
+
   const seenFormats = new Set(mergedArtifacts.map((a) => a?.format));
   for (const hfArt of hfArtifacts) {
     if (!hfArt?.format || !hfArt?.mirror_url || seenFormats.has(hfArt.format)) continue;
@@ -82,12 +100,12 @@ function buildPayload() {
   }
 
   // One HF mirror entry pointing at the primary (tarball) artifact so the UI
-  // does not show four identical "Hugging Face" rows.
+  // shows Hugging Face alongside the primary mirror (deduped in webhook.ts).
   const hfPrimary =
     hfArtifacts.find((a) => a?.format === 'tarball' && a?.mirror_url) ||
     hfArtifacts.find((a) => a?.mirror_url);
   const hfMirrors = hfPrimary
-    ? [{ label: 'Hugging Face', region: 'Global CDN', url: hfPrimary.mirror_url }]
+    ? [{ label: 'Hugging Face Hub', region: 'Global CDN', url: hfPrimary.mirror_url }]
     : [];
   const archRaw = (process.env.ARCH || 'x86_64')
     .split(',')

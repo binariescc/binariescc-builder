@@ -441,6 +441,13 @@ if [[ "${#ARCH_DEPS[@]}" -gt 0 ]]; then
   ARCH_DEPS_JSON="$(printf '%s\n' "${ARCH_DEPS[@]}" | jq -R . | jq -s .)"
 fi
 
+DEB_DEPS_JSON="[]"
+RPM_DEPS_JSON="[]"
+if [[ -n "$DEPS_JSON" ]]; then
+  DEB_DEPS_JSON="$(jq -c 'if type == "object" and (.deb | type == "array") then .deb else [] end' <<<"$DEPS_JSON" 2>/dev/null || echo '[]')"
+  RPM_DEPS_JSON="$(jq -c 'if type == "object" and (.rpm | type == "array") then .rpm else [] end' <<<"$DEPS_JSON" 2>/dev/null || echo '[]')"
+fi
+
 SCRIPTS_JSON="{}"
 if [[ -n "$HOOK_POSTINSTALL" ]]; then
   SCRIPTS_JSON="$(jq --arg p "$HOOK_POSTINSTALL" '. + {postinstall: $p}' <<<"$SCRIPTS_JSON")"
@@ -459,7 +466,9 @@ jq -n \
   --arg description "$DESCRIPTION" \
   --arg homepage "$HOMEPAGE" \
   --argjson contents "$CONTENTS_JSON" \
-  --argjson deps "$ARCH_DEPS_JSON" \
+  --argjson arch_deps "$ARCH_DEPS_JSON" \
+  --argjson deb_deps "$DEB_DEPS_JSON" \
+  --argjson rpm_deps "$RPM_DEPS_JSON" \
   --argjson scripts "$SCRIPTS_JSON" \
   '{
     name: $name,
@@ -472,9 +481,13 @@ jq -n \
     vendor: "binaries.cc",
     homepage: $homepage,
     license: $license,
-    depends: $deps,
     archlinux: {
       packager: $packager
+    },
+    overrides: {
+      archlinux: { depends: $arch_deps },
+      deb: { depends: $deb_deps },
+      rpm: { depends: $rpm_deps }
     },
     contents: $contents
   } + (if ($scripts | length) > 0 then {scripts: $scripts} else {} end)' > "$NFPM_CONFIG"
