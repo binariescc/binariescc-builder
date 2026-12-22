@@ -508,19 +508,29 @@ if tar --zstd -tf "$ARCH_OUT" .INSTALL >/dev/null 2>&1; then
   if [[ -f "$INSTALL_TMP/.INSTALL" ]] && grep -q '^function post_install()' "$INSTALL_TMP/.INSTALL" \
      && ! grep -q '^function post_upgrade()' "$INSTALL_TMP/.INSTALL"; then
     awk '
-      /^function post_install\(\) \{/ { in_block = 1; block = "" }
+      function braces(line,   t, o, c) {
+        t = line
+        o = gsub(/\{/, "", t)
+        c = gsub(/\}/, "", t)
+        return o - c
+      }
+      /^function post_install\(\) \{/ {
+        in_block = 1; depth = braces($0); block = $0 "\n"; next
+      }
       in_block {
         block = block $0 "\n"
-      }
-      in_block && /^\}$/ {
-        printf "%s", block
-        copy = block
-        sub(/^function post_install\(\) \{/, "function post_upgrade() {", copy)
-        printf "%s", copy
-        in_block = 0
+        depth += braces($0)
+        if (depth <= 0) {
+          printf "%s", block
+          copy = block
+          sub(/^function post_install\(\) \{/, "function post_upgrade() {", copy)
+          printf "%s", copy
+          in_block = 0
+          next
+        }
         next
       }
-      !in_block { print }
+      { print }
     ' "$INSTALL_TMP/.INSTALL" > "$INSTALL_TMP/.INSTALL.new"
     mv "$INSTALL_TMP/.INSTALL.new" "$INSTALL_TMP/.INSTALL"
 
