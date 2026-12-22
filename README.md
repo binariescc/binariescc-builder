@@ -5,10 +5,12 @@ Automated Linux package builder for [binaries.cc](https://binaries.cc) running o
 ## Pipeline
 
 1. **Source download (`scripts/source-stage.mjs download`)** — streams a staged Google Drive archive or direct `https://` release URL to disk (`O(1)` RAM, retry with atomic `.part` rename).
-2. **Repack & sign (`scripts/repack.sh`)** — produces clean native artifacts via `nFPM` + multi-threaded `zstd -T0`:
+2. **Repack & sign (`scripts/repack.sh` + `scripts/extract-pkg-meta.mjs`)** — produces clean native artifacts via `nFPM` + multi-threaded `zstd -T0`:
    - Portable `.tar.zst`
-   - GPG-signed Arch Linux `.pkg.tar.zst` (Ed25519 detached signature, metadata dotfiles ordered first, `post_install` mirrored to `post_upgrade` when `.binariescc/postinstall.sh` is present)
-   - Debian `.deb` and Fedora/RHEL `.rpm` (using isolated per-packager `overrides.<packager>.depends`)
+   - GPG-signed Arch Linux `.pkg.tar.zst` (Ed25519 detached signature, metadata dotfiles ordered first, `post_install` mirrored to `post_upgrade`)
+   - Debian/Ubuntu `.deb` (with `configure` / `remove|purge` lifecycle hook wrappers + `dpkg-deb` metadata)
+   - GPG-signed Fedora/RHEL `.rpm` (with `$1 == 0` `%postun` upgrade guard + RPM header metadata)
+   - RSA-4096 signed Alpine Linux `.apk` (with `.post-install` + `.post-upgrade` + `.post-deinstall` + exact `Q1...` control checksum)
 3. **Storage upload:**
    - **Hugging Face Hub (`scripts/upload-hf.mjs`, primary)** — uploads all formats to `<HF_DATASET>` (default `binariescc/binaries`) in **one atomic commit** (batch `preupload` → batch Git LFS + streaming S3 `PUT` + LFS `verify` → single NDJSON commit).
    - **SourceForge FRS (`scripts/upload-sf.mjs`, opt-in mirror)** — disabled by default; enable via repository variable `ENABLE_SF_UPLOAD=1` with `SF_USERNAME`, `SF_PROJECT`, and `SF_SSH_KEY`.
@@ -21,7 +23,8 @@ Automated Linux package builder for [binaries.cc](https://binaries.cc) running o
 | :--- | :--- |
 | `HF_TOKEN` | Fine-grained Hugging Face token with write access to `binariescc/binaries` |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN` | Google Drive staging buffer download & automatic cleanup |
-| `GPG_PRIVATE_KEY` | Ed25519 signing key for Arch Linux `.pkg.tar.zst` packages |
+| `GPG_PRIVATE_KEY` | Unified Ed25519 OpenPGP signing key for Arch `.pkg.tar.zst` and Fedora/RHEL `.rpm` packages |
+| `APK_SIGNING_KEY_PEM` | RSA-4096 private key (PEM) for signing Alpine `.apk` packages (`binariescc.rsa.pub`) |
 | `WEBHOOK_URL`, `WEBHOOK_SECRET` | Signed callback to `https://binaries.cc/api/internal/webhook` |
 
 ### Optional Repository Variables & Mirror Secrets

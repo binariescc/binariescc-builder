@@ -133,6 +133,10 @@ export function buildArtifactRecord(artifact, { filename, sizeBytes, sha256, mir
     packager: artifact.packager || DEFAULT_PACKAGER,
     depends: Array.isArray(artifact.depends) ? artifact.depends : [],
     files: Array.isArray(artifact.files) ? artifact.files : [],
+    repo_meta:
+      artifact.repo_meta && typeof artifact.repo_meta === 'object' && !Array.isArray(artifact.repo_meta)
+        ? artifact.repo_meta
+        : {},
     sha256,
     pgp_sig_b64: artifact.pgp_sig_b64 ?? null,
     vk_doc: null,

@@ -5,7 +5,7 @@ set -euo pipefail
 # into clean native Linux artifacts:
 #   1. tarball (.tar.zst)
 #   2. arch    (.pkg.tar.zst via nFPM + detached Ed25519 GPG signature)
-#   3. deb/rpm (when BUILD_ALL_FORMATS=1, using per-packager nFPM overrides)
+#   3. deb/rpm/apk (when BUILD_ALL_FORMATS=1, signed + per-distro hook wrappers + repo_meta)
 #
 # Required env vars:
 #   SLUG, NAME, VERSION, ARCH, LICENSE, DESCRIPTION, SOURCE_FILE, OUT_DIR
@@ -206,9 +206,30 @@ fi
 HOOK_STAGE=""
 HOOK_POSTINSTALL=""
 HOOK_POSTREMOVE=""
+HOOK_DEB_POSTINSTALL=""
+HOOK_DEB_POSTREMOVE=""
+HOOK_RPM_POSTREMOVE=""
 IS_TAR_ZST=0
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARBALL_OUT="$OUT_DIR/${SLUG}-${CLEAN_VER}-${PKG_ARCH}.tar.zst"
 ARCH_OUT="$OUT_DIR/${SLUG}-${ARCH_PKGVER}-${PKGREL}-${PKG_ARCH}.pkg.tar.zst"
+
+# Wrap a POSIX hook body inside a safe distro lifecycle guard (e.g., deb configure, rpm $1==0)
+wrap_posix_hook() {
+  local src="$1"
+  local dst="$2"
+  local guard_open="$3"
+  local guard_close="$4"
+  {
+    printf '#!/bin/sh\n'
+    printf '%s\n' "$guard_open"
+    # Strip optional leading shebang line from the inner script body
+    sed '1{/^#!/d}' "$src"
+    printf '\n%s\n' "$guard_close"
+  } > "$dst"
+  chmod +x "$dst"
+  sh -n "$dst" || fail "Invalid generated hook wrapper syntax in $(basename "$dst")"
+}
 
 # ---------------------------------------------------------------------------
 # Branch 1: AppImage -> --appimage-extract into /opt/binariescc/<slug>/ (0 deps, no FUSE)
@@ -332,14 +353,34 @@ else
       chmod +x "$HOOK_STAGE/postinstall.sh"
       sh -n "$HOOK_STAGE/postinstall.sh" || fail "Invalid POSIX shell syntax in .binariescc/postinstall.sh"
       HOOK_POSTINSTALL="$HOOK_STAGE/postinstall.sh"
-      echo "Post-install hook staged from .binariescc/"
+      # Debian dpkg passes "configure" on both install and upgrade (skip on abort-upgrade/abort-remove)
+      wrap_posix_hook \
+        "$HOOK_POSTINSTALL" \
+        "$HOOK_STAGE/deb-postinstall.sh" \
+        'case "${1:-configure}" in configure)' \
+        ';; *) exit 0 ;; esac'
+      HOOK_DEB_POSTINSTALL="$HOOK_STAGE/deb-postinstall.sh"
+      echo "Post-install hook staged from .binariescc/ (arch/deb/rpm/apk)"
     fi
     if [[ -n "$RAW_POSTREMOVE" ]]; then
       cp "$RAW_POSTREMOVE" "$HOOK_STAGE/postremove.sh"
       chmod +x "$HOOK_STAGE/postremove.sh"
       sh -n "$HOOK_STAGE/postremove.sh" || fail "Invalid POSIX shell syntax in .binariescc/postremove.sh"
       HOOK_POSTREMOVE="$HOOK_STAGE/postremove.sh"
-      echo "Post-remove hook staged from .binariescc/"
+      # Debian postrm runs on remove/purge only (not upgrade); RPM %postun runs ONLY when $1 == 0
+      wrap_posix_hook \
+        "$HOOK_POSTREMOVE" \
+        "$HOOK_STAGE/deb-postremove.sh" \
+        'case "${1:-remove}" in remove|purge)' \
+        ';; *) exit 0 ;; esac'
+      HOOK_DEB_POSTREMOVE="$HOOK_STAGE/deb-postremove.sh"
+      wrap_posix_hook \
+        "$HOOK_POSTREMOVE" \
+        "$HOOK_STAGE/rpm-postremove.sh" \
+        'if [ "${1:-0}" -eq 0 ]; then' \
+        'fi'
+      HOOK_RPM_POSTREMOVE="$HOOK_STAGE/rpm-postremove.sh"
+      echo "Post-remove hook staged from .binariescc/ (arch/deb/rpm/apk)"
     fi
     find "$PAYLOAD_ROOT" -name '.binariescc' -type d -prune -exec rm -rf {} + 2>/dev/null || true
   fi
@@ -446,17 +487,46 @@ fi
 
 DEB_DEPS_JSON="[]"
 RPM_DEPS_JSON="[]"
+APK_DEPS_JSON="[]"
 if [[ -n "$DEPS_JSON" ]]; then
   DEB_DEPS_JSON="$(jq -c 'if type == "object" and (.deb | type == "array") then .deb else [] end' <<<"$DEPS_JSON" 2>/dev/null || echo '[]')"
   RPM_DEPS_JSON="$(jq -c 'if type == "object" and (.rpm | type == "array") then .rpm else [] end' <<<"$DEPS_JSON" 2>/dev/null || echo '[]')"
+  APK_DEPS_JSON="$(jq -c 'if type == "object" and (.apk | type == "array") then .apk else [] end' <<<"$DEPS_JSON" 2>/dev/null || echo '[]')"
 fi
 
+# Per-packager script blocks so postinstall/postupgrade/postremove follow every distro's lifecycle
 SCRIPTS_JSON="{}"
+DEB_SCRIPTS_JSON="{}"
+RPM_SCRIPTS_JSON="{}"
+APK_EXTRA_JSON="{}"
+
 if [[ -n "$HOOK_POSTINSTALL" ]]; then
   SCRIPTS_JSON="$(jq --arg p "$HOOK_POSTINSTALL" '. + {postinstall: $p}' <<<"$SCRIPTS_JSON")"
+  DEB_SCRIPTS_JSON="$(jq --arg p "$HOOK_DEB_POSTINSTALL" '. + {postinstall: $p}' <<<"$DEB_SCRIPTS_JSON")"
+  RPM_SCRIPTS_JSON="$(jq --arg p "$HOOK_POSTINSTALL" '. + {postinstall: $p}' <<<"$RPM_SCRIPTS_JSON")"
+  # Alpine apk calls .post-upgrade (not .post-install) on upgrade/reinstall
+  APK_EXTRA_JSON="$(jq --arg p "$HOOK_POSTINSTALL" '. + {scripts: {postupgrade: $p}}' <<<"$APK_EXTRA_JSON")"
 fi
 if [[ -n "$HOOK_POSTREMOVE" ]]; then
   SCRIPTS_JSON="$(jq --arg p "$HOOK_POSTREMOVE" '. + {postremove: $p}' <<<"$SCRIPTS_JSON")"
+  DEB_SCRIPTS_JSON="$(jq --arg p "$HOOK_DEB_POSTREMOVE" '. + {postremove: $p}' <<<"$DEB_SCRIPTS_JSON")"
+  RPM_SCRIPTS_JSON="$(jq --arg p "$HOOK_RPM_POSTREMOVE" '. + {postremove: $p}' <<<"$RPM_SCRIPTS_JSON")"
+fi
+
+# Stage signing keys for nFPM RPM (OpenPGP Ed25519) and APK (RSA-4096) signatures
+RPM_EXTRA_JSON="{}"
+if [[ -n "${GPG_PRIVATE_KEY:-}" ]]; then
+  RPM_GPG_KEY_FILE="$WORK_DIR/rpm-signing-key.asc"
+  printf '%s\n' "$GPG_PRIVATE_KEY" > "$RPM_GPG_KEY_FILE"
+  chmod 600 "$RPM_GPG_KEY_FILE"
+  RPM_EXTRA_JSON="$(jq -n --arg k "$RPM_GPG_KEY_FILE" '{signature: {key_file: $k}}')"
+fi
+if [[ -n "${APK_SIGNING_KEY_PEM:-}" ]]; then
+  APK_RSA_KEY_FILE="$WORK_DIR/apk-signing-key.rsa"
+  printf '%s\n' "$APK_SIGNING_KEY_PEM" > "$APK_RSA_KEY_FILE"
+  chmod 600 "$APK_RSA_KEY_FILE"
+  APK_EXTRA_JSON="$(jq --arg k "$APK_RSA_KEY_FILE" --arg n "binariescc.rsa.pub" \
+    '. + {signature: {key_file: $k, key_name: $n}}' <<<"$APK_EXTRA_JSON")"
 fi
 
 jq -n \
@@ -472,7 +542,12 @@ jq -n \
   --argjson arch_deps "$ARCH_DEPS_JSON" \
   --argjson deb_deps "$DEB_DEPS_JSON" \
   --argjson rpm_deps "$RPM_DEPS_JSON" \
+  --argjson apk_deps "$APK_DEPS_JSON" \
   --argjson scripts "$SCRIPTS_JSON" \
+  --argjson deb_scripts "$DEB_SCRIPTS_JSON" \
+  --argjson rpm_scripts "$RPM_SCRIPTS_JSON" \
+  --argjson rpm_extra "$RPM_EXTRA_JSON" \
+  --argjson apk_extra "$APK_EXTRA_JSON" \
   '{
     name: $name,
     arch: $arch,
@@ -489,11 +564,15 @@ jq -n \
     },
     overrides: {
       archlinux: { depends: $arch_deps },
-      deb: { depends: $deb_deps },
-      rpm: { depends: $rpm_deps }
+      deb: ({ depends: $deb_deps } + (if ($deb_scripts | length) > 0 then {scripts: $deb_scripts} else {} end)),
+      rpm: ({ depends: $rpm_deps } + (if ($rpm_scripts | length) > 0 then {scripts: $rpm_scripts} else {} end)),
+      apk: { depends: $apk_deps }
     },
     contents: $contents
-  } + (if ($scripts | length) > 0 then {scripts: $scripts} else {} end)' > "$NFPM_CONFIG"
+  }
+  + (if ($scripts | length) > 0 then {scripts: $scripts} else {} end)
+  + (if ($rpm_extra | length) > 0 then {rpm: $rpm_extra} else {} end)
+  + (if ($apk_extra | length) > 0 then {apk: $apk_extra} else {} end)' > "$NFPM_CONFIG"
 
 echo "Generated nFPM config (pkgrel=${PKGREL}, depends: ${ARCH_DEPS[*]:-none})"
 nfpm package --config "$NFPM_CONFIG" --packager archlinux --target "$ARCH_OUT"
@@ -561,12 +640,16 @@ if tar -I 'zstd -d -T0' -tf "$ARCH_OUT" .INSTALL >/dev/null 2>&1; then
 fi
 
 # ---------------------------------------------------------------------------
-# Build deb / rpm from the same nfpm.yaml (per-packager overrides & hooks)
+# Build deb / rpm / apk from the same nfpm.yaml (signed + per-packager hooks)
 # ---------------------------------------------------------------------------
 EXTRA_NFPM_FILES=()
 if [[ "${BUILD_ALL_FORMATS:-0}" == "1" ]]; then
-  for PACKAGER in deb rpm; do
-    TARGET="$OUT_DIR/${SLUG}-${ARCH_PKGVER}-${PKGREL}-${PKG_ARCH}.${PACKAGER}"
+  for PACKAGER in deb rpm apk; do
+    if [[ "$PACKAGER" == "apk" ]]; then
+      TARGET="$OUT_DIR/${SLUG}-${ARCH_PKGVER}-r${PKGREL}-${PKG_ARCH}.apk"
+    else
+      TARGET="$OUT_DIR/${SLUG}-${ARCH_PKGVER}-${PKGREL}-${PKG_ARCH}.${PACKAGER}"
+    fi
     echo "Building ${PACKAGER} package -> $(basename "$TARGET")"
     if nfpm package --config "$NFPM_CONFIG" --packager "$PACKAGER" --target "$TARGET"; then
       EXTRA_NFPM_FILES+=("${PACKAGER}:${TARGET}")
@@ -647,6 +730,7 @@ append_artifact_json() {
   local deps_json="$4"
   local files_json="$5"
   local sig_b64="$6"
+  local repo_meta_json="${7:-"{}"}"
 
   local fname fsize fsha tmp_file
   fname="$(basename "$fpath")"
@@ -667,6 +751,7 @@ append_artifact_json() {
      --argjson build_date "$BUILD_DATE" \
      --argjson depends "$deps_json" \
      --argjson files "$files_json" \
+     --argjson repo_meta "$repo_meta_json" \
      '. + [{
         format: $fmt,
         arch: $arch,
@@ -679,6 +764,7 @@ append_artifact_json() {
         packager: $packager,
         depends: $depends,
         files: $files,
+        repo_meta: $repo_meta,
         sha256: $sha,
         pgp_sig_b64: (if ($pgp_sig_b64 | length) > 0 then $pgp_sig_b64 else null end)
       }]' "$ARTIFACTS_MANIFEST" > "$tmp_file"
@@ -687,11 +773,28 @@ append_artifact_json() {
 }
 
 echo "Repack complete:"
-append_artifact_json "tarball" "$TARBALL_OUT" 0 '[]' '[]' ''
-append_artifact_json "arch" "$ARCH_OUT" "$INSTALLED_SIZE" "$PKG_DEPS_JSON" "$PKG_FILES_JSON" "$PGP_SIG_B64"
+append_artifact_json "tarball" "$TARBALL_OUT" 0 '[]' '[]' '' '{}'
+append_artifact_json "arch" "$ARCH_OUT" "$INSTALLED_SIZE" "$PKG_DEPS_JSON" "$PKG_FILES_JSON" "$PGP_SIG_B64" '{}'
 for PAIR in "${EXTRA_NFPM_FILES[@]}"; do
   FMT="${PAIR%%:*}"
   FPATH="${PAIR#*:}"
   [[ -f "$FPATH" ]] || continue
-  append_artifact_json "$FMT" "$FPATH" 0 '[]' '[]' ''
+  EXTRA_INST="$INSTALLED_SIZE"
+  EXTRA_DEPS="[]"
+  EXTRA_META="{}"
+  EXTRA_FILES="[]"
+  if [[ "$FMT" == "rpm" ]]; then
+    EXTRA_FILES="$PKG_FILES_JSON"
+  fi
+  if command -v node >/dev/null 2>&1 && [[ -f "$SCRIPT_DIR/extract-pkg-meta.mjs" ]]; then
+    if META_RAW="$(node "$SCRIPT_DIR/extract-pkg-meta.mjs" "$FMT" "$FPATH")"; then
+      PARSED_INST="$(jq -r '.installed_size // 0' <<<"$META_RAW")"
+      [[ "$PARSED_INST" -gt 0 ]] && EXTRA_INST="$PARSED_INST"
+      EXTRA_DEPS="$(jq -c '.depends // []' <<<"$META_RAW")"
+      EXTRA_META="$(jq -c '.repo_meta // {}' <<<"$META_RAW")"
+    else
+      echo "WARNING: failed to extract ${FMT} metadata from $(basename "$FPATH")" >&2
+    fi
+  fi
+  append_artifact_json "$FMT" "$FPATH" "$EXTRA_INST" "$EXTRA_DEPS" "$EXTRA_FILES" '' "$EXTRA_META"
 done

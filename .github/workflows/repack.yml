@@ -194,6 +194,7 @@ jobs:
             "curl:curl"
             "tar:tar"
             "gpg:gnupg"
+            "rpm:rpm"
           )
           if [[ "${ENABLE_SF_UPLOAD:-0}" == "1" ]]; then
             TOOLS+=("rsync:rsync" "sftp:openssh-client")
@@ -223,11 +224,12 @@ jobs:
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
         run: node scripts/source-stage.mjs download
 
-      - name: Repack into native Linux formats (nFPM + GPG)
+      - name: Repack into native Linux formats (nFPM + GPG/RSA)
         id: repack
         env:
           SOURCE_FILE: ${{ steps.download.outputs.source_file }}
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          APK_SIGNING_KEY_PEM: ${{ secrets.APK_SIGNING_KEY_PEM }}
           BUILD_ALL_FORMATS: '1'
         run: bash scripts/repack.sh
 
