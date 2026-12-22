@@ -48,3 +48,7 @@ bash -n scripts/repack.sh
 for f in scripts/*.mjs scripts/lib/*.mjs; do node --check "$f"; done
 node --test tests/*.test.mjs
 ```
+
+## License
+
+Licensed under the **[GNU General Public License v3.0 (GPL-3.0)](./LICENSE)**.
