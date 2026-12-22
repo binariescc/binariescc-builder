@@ -1,14 +1,9 @@
 #!/usr/bin/env node
 /**
- * SourceForge FRS (File Release System) uploader over SSH/rsync + SFTP.
+ * Optional SourceForge FRS (File Release System) mirror uploader over SSH/rsync + SFTP.
  *
- * Primary storage backend for binaries.cc (priority over VK Docs):
- *   - Supports all native Linux formats (.tar.zst, .pkg.tar.zst, .deb, .rpm, .apk) up to 5 GB
- *   - Zero CAPTCHAs, zero extension filters, global CDN mirrors
- *   - Uploads via SFTP directory prep + resumable rsync (`--partial`) to:
- *       frs.sourceforge.net:/home/frs/project/<SF_PROJECT>/<slug>/<version>/<filename>
- *   - Publishes direct download mirror URL:
- *       https://downloads.sourceforge.net/project/<SF_PROJECT>/<slug>/<version>/<filename>
+ * Disabled by default in repack.yml; enable via repository variable ENABLE_SF_UPLOAD=1
+ * along with SF_USERNAME, SF_PROJECT, and SF_SSH_KEY secrets.
  *
  * Security: NEVER prints SF_SSH_KEY; deletes temporary private key file in finally.
  */
@@ -18,51 +13,23 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import {
+  buildArtifactRecord,
+  clearErrorFile,
+  formatMiB,
+  readArtifactsManifest,
+  sanitizeSegment,
+  sleep,
+  withRetry,
+  writeErrorFile,
+} from './lib/common.mjs';
 
 dns.setDefaultResultOrder('ipv4first');
 
-const SF_USERNAME = process.env.SF_USERNAME?.trim() || '';
-const SF_PROJECT = process.env.SF_PROJECT?.trim() || 'binariescc';
-const SF_SSH_KEY = process.env.SF_SSH_KEY || '';
 const SF_HOST = 'frs.sourceforge.net';
-const SLUG = process.env.SLUG?.trim() || '';
-const VERSION = process.env.VERSION?.trim() || '';
-const ARTIFACTS_JSON = process.env.ARTIFACTS_JSON || 'out/artifacts.json';
-const UPLOADED_JSON = process.env.UPLOADED_JSON || 'out/uploaded.json';
-const ERROR_FILE = process.env.ERROR_FILE?.trim() || '';
-
 const PINNED_SF_HOST_KEY =
   'frs.sourceforge.net ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOQD35Ujalhh+JJkPvMckDlhu4dS7WH6NsOJ15iGCJLC';
-
-const MAX_RETRIES = 3;
-const RETRY_DELAYS_MS = [3_000, 7_000];
-const MiB = 1024 * 1024;
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function sanitizeSegment(raw, fallback) {
-  const cleaned = String(raw || '')
-    .trim()
-    .replace(/[^A-Za-z0-9._+-]/g, '_')
-    .replace(/^\.+/, '');
-  return cleaned || fallback;
-}
-
-function writeErrorFile(message) {
-  if (!ERROR_FILE) return;
-  try {
-    const clean = String(message || 'SourceForge FRS upload failed')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 240);
-    fs.mkdirSync(path.dirname(ERROR_FILE), { recursive: true });
-    fs.writeFileSync(ERROR_FILE, `${clean}\n`, 'utf8');
-  } catch {
-    // non-fatal
-  }
-}
 
 function buildSshOpts(keyPath, knownHostsPath) {
   return [
@@ -93,7 +60,7 @@ function prepareKnownHosts(knownHostsPath) {
   fs.writeFileSync(knownHostsPath, `${lines.join('\n')}\n`, { mode: 0o644 });
 }
 
-async function ensureRemoteDirs(sshOpts, remoteBase, slugDir, versionDir) {
+async function ensureRemoteDirs(username, sshOpts, remoteBase, slugDir, versionDir) {
   const batch = [
     `cd ${remoteBase}`,
     `-mkdir ${slugDir}`,
@@ -102,71 +69,62 @@ async function ensureRemoteDirs(sshOpts, remoteBase, slugDir, versionDir) {
     'bye',
   ].join('\n') + '\n';
 
-  let lastErr = null;
-  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-    const res = spawnSync(
-      'sftp',
-      [...sshOpts, '-b', '-', `${SF_USERNAME}@${SF_HOST}`],
-      {
+  await withRetry(
+    async () => {
+      const res = spawnSync('sftp', [...sshOpts, '-b', '-', `${username}@${SF_HOST}`], {
         input: batch,
         encoding: 'utf8',
         timeout: 45_000,
+      });
+      if (res.status !== 0) {
+        const detail = (res.stderr || res.stdout || `sftp exit ${res.status}`).trim().slice(0, 240);
+        const err = new Error(`SFTP mkdir failed: ${detail}`);
+        err.retryable = true;
+        throw err;
       }
-    );
-    if (res.status === 0) {
-      return;
+    },
+    {
+      maxAttempts: 3,
+      delaysMs: [3_000, 7_000],
+      onRetry: (err, attempt, max) => {
+        console.warn(`  SFTP mkdir attempt ${attempt}/${max} failed: ${err.message}`);
+      },
     }
-    const detail = (res.stderr || res.stdout || `sftp exit ${res.status}`).trim().slice(0, 240);
-    lastErr = new Error(`SFTP mkdir failed: ${detail}`);
-    console.warn(`  SFTP mkdir attempt ${attempt}/${MAX_RETRIES} failed: ${detail}`);
-    if (attempt < MAX_RETRIES) {
-      await sleep(RETRY_DELAYS_MS[attempt - 1] ?? 5_000);
-    }
-  }
-  throw lastErr;
+  );
 }
 
-async function rsyncUploadFile(sshOpts, localPath, remoteDest, filename, totalBytes) {
+async function rsyncUploadFile(username, sshOpts, localPath, remoteDest, filename, totalBytes) {
   const sshCmd = ['ssh', ...sshOpts].join(' ');
-  let lastErr = null;
+  const t0 = Date.now();
 
-  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-    const t0 = Date.now();
-    const res = spawnSync(
-      'rsync',
-      [
-        '-a',
-        '--partial',
-        '--timeout=120',
-        '-e', sshCmd,
-        localPath,
-        `${SF_USERNAME}@${SF_HOST}:${remoteDest}`,
-      ],
-      {
-        encoding: 'utf8',
-        timeout: 25 * 60 * 1000,
-      }
-    );
-
-    const elapsedSec = Math.max((Date.now() - t0) / 1000, 0.001);
-    if (res.status === 0) {
-      const speedMiBs = (totalBytes / MiB / elapsedSec).toFixed(2);
-      console.log(
-        `Uploaded ${filename} -> SourceForge FRS (${(totalBytes / MiB).toFixed(2)} MiB, ` +
-          `${elapsedSec.toFixed(2)}s, ${speedMiBs} MiB/s)`
+  await withRetry(
+    async () => {
+      const res = spawnSync(
+        'rsync',
+        ['-a', '--partial', '--timeout=120', '-e', sshCmd, localPath, `${username}@${SF_HOST}:${remoteDest}`],
+        { encoding: 'utf8', timeout: 25 * 60 * 1000 }
       );
-      return;
+      if (res.status !== 0) {
+        const detail = (res.stderr || res.stdout || `rsync exit ${res.status}`).trim().slice(0, 240);
+        const err = new Error(`rsync upload failed for ${filename}: ${detail}`);
+        err.retryable = true;
+        throw err;
+      }
+    },
+    {
+      maxAttempts: 3,
+      delaysMs: [3_000, 7_000],
+      onRetry: (err, attempt, max) => {
+        console.warn(`  rsync attempt ${attempt}/${max} failed for ${filename}: ${err.message}`);
+      },
     }
+  );
 
-    const detail = (res.stderr || res.stdout || `rsync exit ${res.status}`).trim().slice(0, 240);
-    lastErr = new Error(`rsync upload failed for ${filename}: ${detail}`);
-    console.warn(`  rsync attempt ${attempt}/${MAX_RETRIES} failed for ${filename}: ${detail}`);
-    if (attempt < MAX_RETRIES) {
-      await sleep(RETRY_DELAYS_MS[attempt - 1] ?? 7_000);
-    }
-  }
-
-  throw lastErr;
+  const elapsedSec = Math.max((Date.now() - t0) / 1000, 0.001);
+  const speedMiBs = (totalBytes / (1024 * 1024) / elapsedSec).toFixed(2);
+  console.log(
+    `Uploaded ${filename} -> SourceForge FRS (${formatMiB(totalBytes)} MiB, ${elapsedSec.toFixed(1)}s, ${speedMiBs} MiB/s)`
+  );
 }
 
 async function verifyMirrorUrl(mirrorUrl) {
@@ -178,35 +136,33 @@ async function verifyMirrorUrl(mirrorUrl) {
         redirect: 'follow',
         signal: AbortSignal.timeout(15_000),
       });
-      if (res.ok) {
-        console.log(`  Verified direct mirror HTTP ${res.status}: ${mirrorUrl}`);
-        return true;
-      }
-      console.log(`  Mirror check attempt ${attempt}/4 returned HTTP ${res.status} (FRS propagating...)`);
-    } catch (err) {
-      console.log(`  Mirror check attempt ${attempt}/4 error: ${err.message}`);
+      if (res.ok) return true;
+    } catch {
+      // retry
     }
     if (attempt < 4) await sleep(4_000);
   }
-  console.warn(`  Note: SourceForge mirror not yet live after 16s (normal propagation lag): ${mirrorUrl}`);
+  console.warn(`  Note: SourceForge mirror not yet live after 16s: ${mirrorUrl}`);
   return false;
 }
 
 async function main() {
-  if (!SF_USERNAME || !SF_SSH_KEY.trim()) {
-    const msg = 'SF_USERNAME or SF_SSH_KEY not configured — skipping SourceForge FRS';
-    console.log(msg);
+  const username = process.env.SF_USERNAME?.trim() || '';
+  const project = process.env.SF_PROJECT?.trim() || 'binariescc';
+  const sshKey = process.env.SF_SSH_KEY || '';
+  const slugDir = sanitizeSegment(process.env.SLUG, 'packages');
+  const versionDir = sanitizeSegment(process.env.VERSION, 'latest');
+  const artifactsJson = process.env.ARTIFACTS_JSON || 'out/artifacts.json';
+  const uploadedJson = process.env.SF_UPLOADED_JSON || 'out/sf-uploaded.json';
+  const errorFile = process.env.ERROR_FILE?.trim() || '';
+
+  if (!username || !sshKey.trim()) {
+    console.log('SF_USERNAME or SF_SSH_KEY not configured — skipping SourceForge FRS');
     process.exit(2);
   }
 
-  const artifacts = JSON.parse(fs.readFileSync(ARTIFACTS_JSON, 'utf8'));
-  if (!Array.isArray(artifacts) || artifacts.length === 0) {
-    throw new Error(`No artifacts found in ${ARTIFACTS_JSON}`);
-  }
-
-  const slugDir = sanitizeSegment(SLUG, 'packages');
-  const versionDir = sanitizeSegment(VERSION, 'latest');
-  const remoteBase = `/home/frs/project/${SF_PROJECT}`;
+  const artifacts = readArtifactsManifest(artifactsJson);
+  const remoteBase = `/home/frs/project/${project}`;
   const remoteFolder = `${remoteBase}/${slugDir}/${versionDir}`;
 
   const tmpSshDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-ssh-'));
@@ -214,18 +170,15 @@ async function main() {
   const knownHostsPath = path.join(tmpSshDir, 'known_hosts');
 
   try {
-    // Ensure trailing newline so OpenSSH parses the key cleanly
-    const normalizedKey = SF_SSH_KEY.endsWith('\n') ? SF_SSH_KEY : `${SF_SSH_KEY}\n`;
+    const normalizedKey = sshKey.endsWith('\n') ? sshKey : `${sshKey}\n`;
     fs.writeFileSync(keyPath, normalizedKey, { mode: 0o600 });
     fs.chmodSync(keyPath, 0o600);
     prepareKnownHosts(knownHostsPath);
 
     const sshOpts = buildSshOpts(keyPath, knownHostsPath);
-    console.log(
-      `SourceForge FRS uploader initialized (project=${SF_PROJECT}, target=${slugDir}/${versionDir})`
-    );
+    console.log(`SourceForge FRS uploader initialized (project=${project}, target=${slugDir}/${versionDir})`);
 
-    await ensureRemoteDirs(sshOpts, remoteBase, slugDir, versionDir);
+    await ensureRemoteDirs(username, sshOpts, remoteBase, slugDir, versionDir);
 
     const uploaded = [];
     for (const artifact of artifacts) {
@@ -238,49 +191,42 @@ async function main() {
       }
 
       const safeFilename = path.basename(artifact.filename);
-      const remoteDest = `${remoteFolder}/${safeFilename}`;
-      await rsyncUploadFile(sshOpts, artifact.path, remoteDest, safeFilename, stat.size);
+      await rsyncUploadFile(username, sshOpts, artifact.path, `${remoteFolder}/${safeFilename}`, safeFilename, stat.size);
 
       const mirrorUrl =
-        `https://downloads.sourceforge.net/project/${encodeURIComponent(SF_PROJECT)}` +
+        `https://downloads.sourceforge.net/project/${encodeURIComponent(project)}` +
         `/${encodeURIComponent(slugDir)}/${encodeURIComponent(versionDir)}` +
         `/${encodeURIComponent(safeFilename)}`;
 
       await verifyMirrorUrl(mirrorUrl);
 
-      uploaded.push({
-        format: artifact.format,
-        arch: artifact.arch || 'x86_64',
-        filename: safeFilename,
-        pkgrel: artifact.pkgrel ?? 1,
-        size_bytes: stat.size,
-        installed_size: artifact.installed_size ?? 0,
-        build_date: artifact.build_date ?? 0,
-        packager: artifact.packager || 'binaries.cc <maintainers@binaries.cc>',
-        depends: Array.isArray(artifact.depends) ? artifact.depends : [],
-        files: Array.isArray(artifact.files) ? artifact.files : [],
-        sha256: artifact.sha256,
-        pgp_sig_b64: artifact.pgp_sig_b64 ?? null,
-        vk_doc: null,
-        mirror_url: mirrorUrl,
-      });
+      uploaded.push(
+        buildArtifactRecord(artifact, {
+          filename: safeFilename,
+          sizeBytes: stat.size,
+          sha256: artifact.sha256,
+          mirrorUrl,
+        })
+      );
     }
 
-    fs.mkdirSync(path.dirname(UPLOADED_JSON), { recursive: true });
-    fs.writeFileSync(UPLOADED_JSON, `${JSON.stringify(uploaded, null, 2)}\n`, 'utf8');
-    console.log(`Wrote ${uploaded.length} SourceForge FRS mirror URLs to ${UPLOADED_JSON}`);
-
-    // Clear stale error file if previous attempt left anything
-    if (ERROR_FILE && fs.existsSync(ERROR_FILE)) {
-      fs.unlinkSync(ERROR_FILE);
-    }
+    fs.mkdirSync(path.dirname(uploadedJson), { recursive: true });
+    fs.writeFileSync(uploadedJson, `${JSON.stringify(uploaded, null, 2)}\n`, 'utf8');
+    console.log(`Wrote ${uploaded.length} SourceForge FRS URLs to ${uploadedJson}`);
+    clearErrorFile(errorFile);
   } finally {
     fs.rmSync(tmpSshDir, { recursive: true, force: true });
   }
 }
 
-main().catch((err) => {
-  writeErrorFile(err.message);
-  console.error('SourceForge upload failed:', err.message);
-  process.exit(1);
-});
+const isDirectRun =
+  process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isDirectRun) {
+  const errorFile = process.env.ERROR_FILE?.trim() || '';
+  main().catch((err) => {
+    writeErrorFile(errorFile, err.message, 'SourceForge FRS upload failed');
+    console.error('SourceForge upload failed:', err.message);
+    process.exit(1);
+  });
+}

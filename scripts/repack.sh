@@ -179,7 +179,9 @@ detect_arch_deps() {
     )
   fi
 
-  printf '%s\n' "${!resolved_deps[@]}" | sed '/^$/d' | sort -u
+  if [[ "${#resolved_deps[@]}" -gt 0 ]]; then
+    printf '%s\n' "${!resolved_deps[@]}" | sed '/^$/d' | sort -u
+  fi
 }
 
 is_elf_file() {
@@ -247,7 +249,7 @@ if [[ "$IS_APPIMAGE" -eq 1 ]]; then
 
   # Extract best icon (SVG or largest PNG) if present
   ICON_SVG="$(find "$OPT_STAGE" -maxdepth 3 -name '*.svg' -type f | head -n 1 || true)"
-  ICON_PNG="$(find "$OPT_STAGE" -maxdepth 3 -name '*.png' -type f -printf '%s %p\n' 2>/dev/null | sort -rn | head -n 1 | awk '{print $2}' || true)"
+  ICON_PNG="$(find "$OPT_STAGE" -maxdepth 3 -name '*.png' -type f -printf '%s %p\n' 2>/dev/null | sort -rn | head -n 1 | cut -d' ' -f2- || true)"
   if [[ -n "$ICON_SVG" ]]; then
     append_content "$(jq -n --arg src "$ICON_SVG" --arg dst "/usr/share/icons/hicolor/scalable/apps/${SLUG}.svg" \
       '{src: $src, dst: $dst}')"
@@ -278,7 +280,7 @@ else
       tar -xJf "$SOURCE_FILE" -C "$EXTRACT_DIR"
       ;;
     *.tar.zst|*.tzst)
-      tar --zstd -xf "$SOURCE_FILE" -C "$EXTRACT_DIR"
+      tar -I 'zstd -d -T0' -xf "$SOURCE_FILE" -C "$EXTRACT_DIR"
       IS_TAR_ZST=1
       ;;
     *.tar.bz2|*.tbz|*.tbz2)
@@ -497,14 +499,13 @@ echo "Generated nFPM config (pkgrel=${PKGREL}, depends: ${ARCH_DEPS[*]:-none})"
 nfpm package --config "$NFPM_CONFIG" --packager archlinux --target "$ARCH_OUT"
 
 # ---------------------------------------------------------------------------
-# Arch pacman calls post_upgrade (not post_install) on -S over an existing
-# package. nFPM only emits post_install, so mirror it into post_upgrade in the
-# emitted .INSTALL script to keep hooks (keygen, desktop entry) firing on
-# reinstall/upgrade as well.
+# Arch pacman invokes post_upgrade (not post_install) on -S over an existing
+# package. nFPM only emits post_install, so mirror it into post_upgrade in
+# .INSTALL and repack with metadata dotfiles first + multi-threaded zstd.
 # ---------------------------------------------------------------------------
-if tar --zstd -tf "$ARCH_OUT" .INSTALL >/dev/null 2>&1; then
+if tar -I 'zstd -d -T0' -tf "$ARCH_OUT" .INSTALL >/dev/null 2>&1; then
   INSTALL_TMP="$(mktemp -d "${WORK_DIR:-${TMPDIR:-/tmp}}/install-hook.XXXXXX")"
-  tar --zstd -xf "$ARCH_OUT" -C "$INSTALL_TMP" .INSTALL 2>/dev/null || true
+  tar -I 'zstd -d -T0' -xf "$ARCH_OUT" -C "$INSTALL_TMP" .INSTALL 2>/dev/null || true
   if [[ -f "$INSTALL_TMP/.INSTALL" ]] && grep -q '^function post_install()' "$INSTALL_TMP/.INSTALL" \
      && ! grep -q '^function post_upgrade()' "$INSTALL_TMP/.INSTALL"; then
     awk '
@@ -534,27 +535,38 @@ if tar --zstd -tf "$ARCH_OUT" .INSTALL >/dev/null 2>&1; then
     ' "$INSTALL_TMP/.INSTALL" > "$INSTALL_TMP/.INSTALL.new"
     mv "$INSTALL_TMP/.INSTALL.new" "$INSTALL_TMP/.INSTALL"
 
-    # tar cannot append to a zstd-compressed archive: unpack, replace the file, repack.
     REWRAP_DIR="$INSTALL_TMP/rewrap"
     mkdir -p "$REWRAP_DIR"
-    tar --zstd -xf "$ARCH_OUT" -C "$REWRAP_DIR"
+    tar -I 'zstd -d -T0' -xf "$ARCH_OUT" -C "$REWRAP_DIR"
     cp -f "$INSTALL_TMP/.INSTALL" "$REWRAP_DIR/.INSTALL"
-    tar --zstd -cf "$ARCH_OUT" -C "$REWRAP_DIR" --transform 's,^\./,,' .
+
+    # Keep Arch metadata dotfiles first in the archive (standard makepkg layout)
+    # and avoid GNU tar --transform so relative symlinks are never rewritten.
+    REWRAP_ITEMS=()
+    for meta in .PKGINFO .MTREE .BUILDINFO .INSTALL; do
+      [[ -e "$REWRAP_DIR/$meta" ]] && REWRAP_ITEMS+=("$meta")
+    done
+    while IFS= read -r -d '' entry; do
+      base="${entry#"$REWRAP_DIR"/}"
+      case "$base" in
+        .PKGINFO|.MTREE|.BUILDINFO|.INSTALL) continue ;;
+      esac
+      REWRAP_ITEMS+=("$base")
+    done < <(find "$REWRAP_DIR" -mindepth 1 -maxdepth 1 -print0 | LC_ALL=C sort -z)
+
+    tar -I 'zstd -T0 -6' -cf "$ARCH_OUT" -C "$REWRAP_DIR" "${REWRAP_ITEMS[@]}"
     echo "Mirrored post_install into post_upgrade in .INSTALL"
   fi
   rm -rf "$INSTALL_TMP"
 fi
 
 # ---------------------------------------------------------------------------
-# Build deb / rpm / apk from the same nfpm.yaml (hooks mapped per packager)
+# Build deb / rpm from the same nfpm.yaml (per-packager overrides & hooks)
 # ---------------------------------------------------------------------------
 EXTRA_NFPM_FILES=()
 if [[ "${BUILD_ALL_FORMATS:-0}" == "1" ]]; then
-  EXTRA_DIR="$OUT_DIR"
-  # deb + rpm only: apk is not a supported format in the binaries.cc D1 schema
   for PACKAGER in deb rpm; do
-    EXT="$PACKAGER"
-    TARGET="$EXTRA_DIR/${SLUG}-${ARCH_PKGVER}-${PKGREL}-${PKG_ARCH}.${EXT}"
+    TARGET="$OUT_DIR/${SLUG}-${ARCH_PKGVER}-${PKGREL}-${PKG_ARCH}.${PACKAGER}"
     echo "Building ${PACKAGER} package -> $(basename "$TARGET")"
     if nfpm package --config "$NFPM_CONFIG" --packager "$PACKAGER" --target "$TARGET"; then
       EXTRA_NFPM_FILES+=("${PACKAGER}:${TARGET}")
@@ -568,7 +580,7 @@ fi
 # ---------------------------------------------------------------------------
 # Extract exact pacman repo metadata from generated .pkg.tar.zst (.PKGINFO + files)
 # ---------------------------------------------------------------------------
-PKGINFO_RAW="$(tar --zstd -xOf "$ARCH_OUT" .PKGINFO)"
+PKGINFO_RAW="$(tar -I 'zstd -d -T0' -xOf "$ARCH_OUT" .PKGINFO)"
 INSTALLED_SIZE="$(awk -F' = ' '$1 == "size" {print $2; exit}' <<<"$PKGINFO_RAW" | tr -dc '0-9')"
 BUILD_DATE="$(awk -F' = ' '$1 == "builddate" {print $2; exit}' <<<"$PKGINFO_RAW" | tr -dc '0-9')"
 PKG_PACKAGER="$(awk -F' = ' '$1 == "packager" {print $2; exit}' <<<"$PKGINFO_RAW")"
@@ -582,7 +594,7 @@ PKG_DEPS_JSON="$(
 )"
 
 PKG_FILES_JSON="$(
-  tar --zstd -tf "$ARCH_OUT" \
+  tar -I 'zstd -d -T0' -tf "$ARCH_OUT" \
     | awk '
       {
         sub(/^\.\//, "")
@@ -623,101 +635,63 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Compute exact sizes & SHA-256 checksums for tarball + arch artifacts
+# Compute exact sizes & SHA-256 checksums and write artifacts.json
 # ---------------------------------------------------------------------------
-TARBALL_SIZE="$(stat -c %s "$TARBALL_OUT")"
-TARBALL_SHA="$(sha256sum "$TARBALL_OUT" | awk '{print $1}')"
-ARCH_SIZE="$(stat -c %s "$ARCH_OUT")"
-ARCH_SHA="$(sha256sum "$ARCH_OUT" | awk '{print $1}')"
+ARTIFACTS_MANIFEST="$OUT_DIR/artifacts.json"
+printf '[]\n' > "$ARTIFACTS_MANIFEST"
 
-jq -n \
-  --arg arch "$PKG_ARCH" \
-  --argjson pkgrel "$PKGREL" \
-  --arg packager "$PKG_PACKAGER" \
-  --argjson installed_size "$INSTALLED_SIZE" \
-  --argjson build_date "$BUILD_DATE" \
-  --argjson depends "$PKG_DEPS_JSON" \
-  --argjson files "$PKG_FILES_JSON" \
-  --arg pgp_sig_b64 "$PGP_SIG_B64" \
-  --arg tb_file "$(basename "$TARBALL_OUT")" \
-  --arg tb_path "$TARBALL_OUT" \
-  --argjson tb_size "$TARBALL_SIZE" \
-  --arg tb_sha "$TARBALL_SHA" \
-  --arg arch_file "$(basename "$ARCH_OUT")" \
-  --arg arch_path "$ARCH_OUT" \
-  --argjson arch_size "$ARCH_SIZE" \
-  --arg arch_sha "$ARCH_SHA" \
-  '[
-    {
-      format: "tarball",
-      arch: $arch,
-      filename: $tb_file,
-      pkgrel: $pkgrel,
-      path: $tb_path,
-      size_bytes: $tb_size,
-      installed_size: 0,
-      build_date: $build_date,
-      packager: $packager,
-      depends: [],
-      files: [],
-      sha256: $tb_sha,
-      pgp_sig_b64: null
-    },
-    {
-      format: "arch",
-      arch: $arch,
-      filename: $arch_file,
-      pkgrel: $pkgrel,
-      path: $arch_path,
-      size_bytes: $arch_size,
-      installed_size: $installed_size,
-      build_date: $build_date,
-      packager: $packager,
-      depends: $depends,
-      files: $files,
-      sha256: $arch_sha,
-      pgp_sig_b64: (if ($pgp_sig_b64 | length) > 0 then $pgp_sig_b64 else null end)
-    }
-  ]' > "$OUT_DIR/artifacts.json"
+append_artifact_json() {
+  local fmt="$1"
+  local fpath="$2"
+  local inst_size="$3"
+  local deps_json="$4"
+  local files_json="$5"
+  local sig_b64="$6"
 
-if [[ "${#EXTRA_NFPM_FILES[@]}" -gt 0 ]]; then
-  ARTIFACTS_TMP="$WORK_DIR/artifacts.json"
-  cp "$OUT_DIR/artifacts.json" "$ARTIFACTS_TMP"
-  for PAIR in "${EXTRA_NFPM_FILES[@]}"; do
-    FMT="${PAIR%%:*}"
-    FPATH="${PAIR#*:}"
-    [[ -f "$FPATH" ]] || continue
-    FSIZE="$(stat -c %s "$FPATH")"
-    FSHA="$(sha256sum "$FPATH" | awk '{print $1}')"
-    jq --arg fmt "$FMT" \
-       --arg fn "$(basename "$FPATH")" \
-       --arg fp "$FPATH" \
-       --arg sha "$FSHA" \
-       --argjson size "$FSIZE" \
-       --argjson build_date "$BUILD_DATE" \
-       --arg arch "$PKG_ARCH" \
-       --argjson pkgrel "$PKGREL" \
-       --arg packager "$PKG_PACKAGER" \
-       '. + [{
-          format: $fmt,
-          arch: $arch,
-          filename: $fn,
-          pkgrel: $pkgrel,
-          path: $fp,
-          size_bytes: $size,
-          installed_size: 0,
-          build_date: $build_date,
-          packager: $packager,
-          depends: [],
-          files: [],
-          sha256: $sha,
-          pgp_sig_b64: null
-        }]' "$ARTIFACTS_TMP" > "$OUT_DIR/artifacts.json"
-    cp "$OUT_DIR/artifacts.json" "$ARTIFACTS_TMP"
-    echo "  ${FMT}: $(basename "$FPATH") (${FSIZE} bytes, sha256=${FSHA:0:16}...)"
-  done
-fi
+  local fname fsize fsha tmp_file
+  fname="$(basename "$fpath")"
+  fsize="$(stat -c %s "$fpath")"
+  fsha="$(sha256sum "$fpath" | awk '{print $1}')"
+  tmp_file="$WORK_DIR/artifacts.tmp.json"
+
+  jq --arg fmt "$fmt" \
+     --arg arch "$PKG_ARCH" \
+     --arg fn "$fname" \
+     --arg fp "$fpath" \
+     --arg sha "$fsha" \
+     --arg packager "$PKG_PACKAGER" \
+     --arg pgp_sig_b64 "$sig_b64" \
+     --argjson pkgrel "$PKGREL" \
+     --argjson size "$fsize" \
+     --argjson installed_size "$inst_size" \
+     --argjson build_date "$BUILD_DATE" \
+     --argjson depends "$deps_json" \
+     --argjson files "$files_json" \
+     '. + [{
+        format: $fmt,
+        arch: $arch,
+        filename: $fn,
+        pkgrel: $pkgrel,
+        path: $fp,
+        size_bytes: $size,
+        installed_size: $installed_size,
+        build_date: $build_date,
+        packager: $packager,
+        depends: $depends,
+        files: $files,
+        sha256: $sha,
+        pgp_sig_b64: (if ($pgp_sig_b64 | length) > 0 then $pgp_sig_b64 else null end)
+      }]' "$ARTIFACTS_MANIFEST" > "$tmp_file"
+  mv "$tmp_file" "$ARTIFACTS_MANIFEST"
+  printf '  %-8s %s (%s bytes, sha256=%s...)\n' "${fmt}:" "$fname" "$fsize" "${fsha:0:16}"
+}
 
 echo "Repack complete:"
-echo "  tarball: $(basename "$TARBALL_OUT") (${TARBALL_SIZE} bytes, sha256=${TARBALL_SHA:0:16}...)"
-echo "  arch:    $(basename "$ARCH_OUT") (${ARCH_SIZE} bytes, sha256=${ARCH_SHA:0:16}...)"
+append_artifact_json "tarball" "$TARBALL_OUT" 0 '[]' '[]' ''
+append_artifact_json "arch" "$ARCH_OUT" "$INSTALLED_SIZE" "$PKG_DEPS_JSON" "$PKG_FILES_JSON" "$PGP_SIG_B64"
+for PAIR in "${EXTRA_NFPM_FILES[@]}"; do
+  FMT="${PAIR%%:*}"
+  FPATH="${PAIR#*:}"
+  [[ -f "$FPATH" ]] || continue
+  append_artifact_json "$FMT" "$FPATH" 0 '[]' '[]' ''
+done

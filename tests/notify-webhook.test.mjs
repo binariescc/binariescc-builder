@@ -1,57 +1,68 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mergeArtifactsAndMirrors, signBody } from '../scripts/notify-webhook.mjs';
+import { mergeStorageOutputs, signBody } from '../scripts/notify-webhook.mjs';
 
-test('VK fallback + HF mirror attaches HF mirror_url onto VK artifacts and appends deb/rpm', () => {
-  const vkPrimary = [
-    { format: 'tarball', filename: 'rg.tar.zst', vk_doc: 'doc1_2', mirror_url: null },
-    { format: 'arch', filename: 'rg.pkg.tar.zst', vk_doc: 'doc1_3', mirror_url: null },
-  ];
-  const hfMirror = [
-    { format: 'tarball', filename: 'rg.tar.zst', vk_doc: null, mirror_url: 'https://huggingface.co/datasets/binariescc/binaries/resolve/main/rg/1.0/rg.tar.zst' },
-    { format: 'arch', filename: 'rg.pkg.tar.zst', vk_doc: null, mirror_url: 'https://huggingface.co/datasets/binariescc/binaries/resolve/main/rg/1.0/rg.pkg.tar.zst' },
-    { format: 'deb', filename: 'rg.deb', vk_doc: null, mirror_url: 'https://huggingface.co/datasets/binariescc/binaries/resolve/main/rg/1.0/rg.deb' },
-    { format: 'rpm', filename: 'rg.rpm', vk_doc: null, mirror_url: 'https://huggingface.co/datasets/binariescc/binaries/resolve/main/rg/1.0/rg.rpm' },
+test('HF primary produces all artifacts and Global CDN mirror entry', () => {
+  const hfArtifacts = [
+    { format: 'tarball', arch: 'x86_64', filename: 'rg.tar.zst', mirror_url: 'https://huggingface.co/datasets/binariescc/binaries/resolve/main/rg/1.0/rg.tar.zst' },
+    { format: 'arch', arch: 'x86_64', filename: 'rg.pkg.tar.zst', mirror_url: 'https://huggingface.co/datasets/binariescc/binaries/resolve/main/rg/1.0/rg.pkg.tar.zst' },
+    { format: 'deb', arch: 'x86_64', filename: 'rg.deb', mirror_url: 'https://huggingface.co/datasets/binariescc/binaries/resolve/main/rg/1.0/rg.deb' },
+    { format: 'rpm', arch: 'x86_64', filename: 'rg.rpm', mirror_url: 'https://huggingface.co/datasets/binariescc/binaries/resolve/main/rg/1.0/rg.rpm' },
   ];
 
-  const { mergedArtifacts, hfMirrors } = mergeArtifactsAndMirrors(vkPrimary, hfMirror);
+  const { mergedArtifacts, mirrors } = mergeStorageOutputs([
+    { label: 'Hugging Face Hub', region: 'Global CDN', artifacts: hfArtifacts },
+    { label: 'SourceForge FRS', region: 'Global Mirrors', artifacts: [] },
+  ]);
+
   assert.equal(mergedArtifacts.length, 4);
-  assert.equal(mergedArtifacts[0].vk_doc, 'doc1_2');
-  assert.equal(mergedArtifacts[0].mirror_url, hfMirror[0].mirror_url);
-  assert.equal(mergedArtifacts[1].vk_doc, 'doc1_3');
-  assert.equal(mergedArtifacts[1].mirror_url, hfMirror[1].mirror_url);
   assert.deepEqual(
     mergedArtifacts.map((a) => a.format),
     ['tarball', 'arch', 'deb', 'rpm']
   );
-  assert.equal(hfMirrors.length, 1);
-  assert.equal(hfMirrors[0].label, 'Hugging Face Hub');
+  assert.equal(mirrors.length, 1);
+  assert.equal(mirrors[0].label, 'Hugging Face Hub');
+  assert.equal(mirrors[0].url, hfArtifacts[0].mirror_url);
 });
 
-test('SF primary + HF mirror preserves SF primary URL and appends HF-only formats', () => {
-  const sfPrimary = [
-    { format: 'tarball', filename: 'rg.tar.zst', vk_doc: null, mirror_url: 'https://downloads.sourceforge.net/project/binariescc/rg/1.0/rg.tar.zst' },
-    { format: 'arch', filename: 'rg.pkg.tar.zst', vk_doc: null, mirror_url: 'https://downloads.sourceforge.net/project/binariescc/rg/1.0/rg.pkg.tar.zst' },
+test('HF primary + optional SF mirror keeps HF primary URLs and records both mirrors', () => {
+  const hfArtifacts = [
+    { format: 'tarball', arch: 'amd64', filename: 'rg.tar.zst', mirror_url: 'https://huggingface.co/datasets/binariescc/binaries/resolve/main/rg/1.0/rg.tar.zst' },
+    { format: 'arch', arch: 'amd64', filename: 'rg.pkg.tar.zst', mirror_url: 'https://huggingface.co/datasets/binariescc/binaries/resolve/main/rg/1.0/rg.pkg.tar.zst' },
   ];
-  const hfMirror = [
-    { format: 'tarball', filename: 'rg.tar.zst', vk_doc: null, mirror_url: 'https://huggingface.co/datasets/binariescc/binaries/resolve/main/rg/1.0/rg.tar.zst' },
-    { format: 'deb', filename: 'rg.deb', vk_doc: null, mirror_url: 'https://huggingface.co/datasets/binariescc/binaries/resolve/main/rg/1.0/rg.deb' },
+  const sfArtifacts = [
+    { format: 'tarball', arch: 'x86_64', filename: 'rg.tar.zst', mirror_url: 'https://downloads.sourceforge.net/project/binariescc/rg/1.0/rg.tar.zst' },
+    { format: 'deb', arch: 'x86_64', filename: 'rg.deb', mirror_url: 'https://downloads.sourceforge.net/project/binariescc/rg/1.0/rg.deb' },
   ];
 
-  const { mergedArtifacts } = mergeArtifactsAndMirrors(sfPrimary, hfMirror);
+  const { mergedArtifacts, mirrors } = mergeStorageOutputs([
+    { label: 'Hugging Face Hub', region: 'Global CDN', artifacts: hfArtifacts },
+    { label: 'SourceForge FRS', region: 'Global Mirrors', artifacts: sfArtifacts },
+  ]);
+
   assert.equal(mergedArtifacts.length, 3);
-  assert.equal(mergedArtifacts[0].mirror_url, sfPrimary[0].mirror_url);
+  assert.equal(mergedArtifacts[0].arch, 'x86_64');
+  assert.equal(mergedArtifacts[0].mirror_url, hfArtifacts[0].mirror_url);
   assert.equal(mergedArtifacts[2].format, 'deb');
+  assert.equal(mergedArtifacts[2].mirror_url, sfArtifacts[1].mirror_url);
+  assert.deepEqual(
+    mirrors.map((m) => m.label),
+    ['Hugging Face Hub', 'SourceForge FRS']
+  );
 });
 
-test('HF-only rescue works when both SF and VK failed', () => {
-  const hfMirror = [
-    { format: 'tarball', filename: 'rg.tar.zst', vk_doc: null, mirror_url: 'https://huggingface.co/datasets/binariescc/binaries/resolve/main/rg/1.0/rg.tar.zst' },
-    { format: 'arch', filename: 'rg.pkg.tar.zst', vk_doc: null, mirror_url: 'https://huggingface.co/datasets/binariescc/binaries/resolve/main/rg/1.0/rg.pkg.tar.zst' },
+test('Secondary storage rescues build if primary layer is empty', () => {
+  const sfArtifacts = [
+    { format: 'tarball', arch: 'x86_64', filename: 'rg.tar.zst', mirror_url: 'https://downloads.sourceforge.net/project/binariescc/rg/1.0/rg.tar.zst' },
   ];
-  const { mergedArtifacts } = mergeArtifactsAndMirrors([], hfMirror);
-  assert.equal(mergedArtifacts.length, 2);
-  assert.equal(mergedArtifacts[0].mirror_url, hfMirror[0].mirror_url);
+  const { mergedArtifacts, mirrors } = mergeStorageOutputs([
+    { label: 'Hugging Face Hub', region: 'Global CDN', artifacts: [] },
+    { label: 'SourceForge FRS', region: 'Global Mirrors', artifacts: sfArtifacts },
+  ]);
+
+  assert.equal(mergedArtifacts.length, 1);
+  assert.equal(mirrors.length, 1);
+  assert.equal(mirrors[0].label, 'SourceForge FRS');
 });
 
 test('signBody emits valid sha256 HMAC header format', () => {

@@ -145,6 +145,7 @@ jobs:
           mkdir -p "${RUNNER_TEMP}/binariescc-out" "${RUNNER_TEMP}/binariescc-src"
           {
             echo "TMPDIR=${RUNNER_TEMP}"
+            echo "SRC_DIR=${RUNNER_TEMP}/binariescc-src"
             echo "OUT_DIR=${RUNNER_TEMP}/binariescc-out"
             echo "ERROR_FILE=${RUNNER_TEMP}/binariescc-out/error.txt"
           } >> "$GITHUB_ENV"
@@ -179,10 +180,26 @@ jobs:
           df -h "$RUNNER_TEMP"
 
       - name: Install nFPM and verify packaging tools
+        env:
+          ENABLE_SF_UPLOAD: ${{ vars.ENABLE_SF_UPLOAD }}
         run: |
           set -euo pipefail
+          TOOLS=(
+            "readelf:binutils"
+            "zstd:zstd"
+            "xz:xz-utils"
+            "jq:jq"
+            "file:file"
+            "unzip:unzip"
+            "curl:curl"
+            "tar:tar"
+            "gpg:gnupg"
+          )
+          if [[ "${ENABLE_SF_UPLOAD:-0}" == "1" ]]; then
+            TOOLS+=("rsync:rsync" "sftp:openssh-client")
+          fi
           MISSING=()
-          for pair in "readelf:binutils" "zstd:zstd" "xz:xz-utils" "jq:jq" "file:file" "unzip:unzip" "curl:curl" "tar:tar" "gpg:gnupg" "rsync:rsync" "sftp:openssh-client"; do
+          for pair in "${TOOLS[@]}"; do
             cmd="${pair%%:*}"
             pkg="${pair#*:}"
             command -v "$cmd" >/dev/null 2>&1 || MISSING+=("$pkg")
@@ -204,60 +221,9 @@ jobs:
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
-        run: |
-          set -euo pipefail
-          SRC_DIR="${RUNNER_TEMP}/binariescc-src"
+        run: node scripts/source-stage.mjs download
 
-          if [[ "$SOURCE_TYPE" == "gdrive" ]]; then
-            if [[ ! "$SOURCE_REF" =~ ^[a-zA-Z0-9_-]{8,128}$ ]]; then
-              echo "Invalid Google Drive file ID format" > "$ERROR_FILE"
-              echo "ERROR: Invalid Google Drive file ID format" >&2
-              exit 1
-            fi
-            TOKEN_JSON="$(curl -fsS --max-time 30 -X POST https://oauth2.googleapis.com/token \
-              -d "client_id=${GOOGLE_CLIENT_ID}" \
-              -d "client_secret=${GOOGLE_CLIENT_SECRET}" \
-              -d "refresh_token=${GOOGLE_REFRESH_TOKEN}" \
-              -d "grant_type=refresh_token")"
-            GD_TOKEN="$(jq -r '.access_token // empty' <<<"$TOKEN_JSON")"
-            if [[ -z "$GD_TOKEN" ]]; then
-              echo "Failed to obtain Google Drive access token" > "$ERROR_FILE"
-              echo "ERROR: Failed to obtain Google Drive access token" >&2
-              exit 1
-            fi
-            echo "::add-mask::$GD_TOKEN"
-
-            META_JSON="$(curl -fsS --max-time 30 -H "Authorization: Bearer ${GD_TOKEN}" \
-              "https://www.googleapis.com/drive/v3/files/${SOURCE_REF}?fields=name,size")"
-            ORIG_NAME="$(jq -r '.name // "source.tar.zst"' <<<"$META_JSON" | tr '/' '_' | tr -d '\r\n')"
-            SRC_FILE="${SRC_DIR}/${ORIG_NAME}"
-            echo "Downloading staged Drive file '${ORIG_NAME}'..."
-            curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 600 \
-              -H "Authorization: Bearer ${GD_TOKEN}" \
-              "https://www.googleapis.com/drive/v3/files/${SOURCE_REF}?alt=media" \
-              -o "$SRC_FILE"
-          elif [[ "$SOURCE_TYPE" == "url" ]]; then
-            if [[ "$SOURCE_REF" != https://* ]]; then
-              echo "Direct source_ref must be an https:// URL" > "$ERROR_FILE"
-              echo "ERROR: Direct source_ref must be an https:// URL" >&2
-              exit 1
-            fi
-            URL_BASE="$(basename "${SOURCE_REF%%\?*}")"
-            [[ -z "$URL_BASE" || "$URL_BASE" == "/" ]] && URL_BASE="${SLUG}.tar.zst"
-            SRC_FILE="${SRC_DIR}/${URL_BASE}"
-            echo "Downloading from URL into '${URL_BASE}'..."
-            curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 600 \
-              "$SOURCE_REF" -o "$SRC_FILE"
-          else
-            echo "Unknown source_type '${SOURCE_TYPE}'" > "$ERROR_FILE"
-            echo "ERROR: Unknown source_type '$SOURCE_TYPE'" >&2
-            exit 1
-          fi
-
-          ls -lh "$SRC_FILE"
-          echo "source_file=${SRC_FILE}" >> "$GITHUB_OUTPUT"
-
-      - name: Repack into .tar.zst and .pkg.tar.zst (nFPM + GPG)
+      - name: Repack into native Linux formats (nFPM + GPG)
         id: repack
         env:
           SOURCE_FILE: ${{ steps.download.outputs.source_file }}
@@ -265,39 +231,26 @@ jobs:
           BUILD_ALL_FORMATS: '1'
         run: bash scripts/repack.sh
 
-      - name: Upload artifacts to SourceForge FRS (primary)
+      - name: Upload artifacts to Hugging Face Hub (primary)
+        id: upload_hf
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_DATASET: ${{ vars.HF_DATASET || 'binariescc/binaries' }}
+          ARTIFACTS_JSON: ${{ runner.temp }}/binariescc-out/artifacts.json
+          HF_UPLOADED_JSON: ${{ runner.temp }}/binariescc-out/hf-uploaded.json
+        run: node scripts/upload-hf.mjs
+
+      - name: Mirror artifacts to SourceForge FRS (optional)
         id: upload_sf
+        if: "(success() || failure()) && steps.repack.outcome == 'success' && vars.ENABLE_SF_UPLOAD == '1'"
         continue-on-error: true
         env:
           SF_USERNAME: ${{ secrets.SF_USERNAME }}
           SF_PROJECT: ${{ secrets.SF_PROJECT }}
           SF_SSH_KEY: ${{ secrets.SF_SSH_KEY }}
           ARTIFACTS_JSON: ${{ runner.temp }}/binariescc-out/artifacts.json
-          UPLOADED_JSON: ${{ runner.temp }}/binariescc-out/uploaded.json
+          SF_UPLOADED_JSON: ${{ runner.temp }}/binariescc-out/sf-uploaded.json
         run: node scripts/upload-sf.mjs
-
-      - name: Upload artifacts to VK Docs (fallback)
-        id: upload_vk
-        if: success() && steps.upload_sf.outcome != 'success'
-        continue-on-error: true
-        env:
-          VK_WEB_TOKEN: ${{ secrets.VK_WEB_TOKEN }}
-          VK_TOKEN: ${{ secrets.VK_TOKEN }}
-          VK_GROUP_ID: ${{ secrets.VK_GROUP_ID }}
-          ARTIFACTS_JSON: ${{ runner.temp }}/binariescc-out/artifacts.json
-          UPLOADED_JSON: ${{ runner.temp }}/binariescc-out/uploaded.json
-        run: node scripts/upload-vk.mjs
-
-      - name: Mirror artifacts to Hugging Face Hub (always)
-        id: upload_hf
-        if: "!cancelled() && steps.repack.outcome == 'success'"
-        continue-on-error: true
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          HF_DATASET: binariescc/binaries
-          ARTIFACTS_JSON: ${{ runner.temp }}/binariescc-out/artifacts.json
-          HF_UPLOADED_JSON: ${{ runner.temp }}/binariescc-out/hf-uploaded.json
-        run: node scripts/upload-hf.mjs
 
       - name: Cleanup temporary file from Google Drive
         if: always() && inputs.source_type == 'gdrive'
@@ -305,42 +258,22 @@ jobs:
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [[ ! "$SOURCE_REF" =~ ^[a-zA-Z0-9_-]{8,128}$ ]]; then
-            exit 0
-          fi
-          TOKEN_JSON="$(curl -fsS --max-time 30 -X POST https://oauth2.googleapis.com/token \
-            -d "client_id=${GOOGLE_CLIENT_ID}" \
-            -d "client_secret=${GOOGLE_CLIENT_SECRET}" \
-            -d "refresh_token=${GOOGLE_REFRESH_TOKEN}" \
-            -d "grant_type=refresh_token")"
-          GD_TOKEN="$(jq -r '.access_token // empty' <<<"$TOKEN_JSON")"
-          if [[ -z "$GD_TOKEN" ]]; then
-            echo "WARNING: Could not refresh Google token for cleanup" >&2
-            exit 0
-          fi
-          echo "::add-mask::$GD_TOKEN"
-          HTTP_CODE="$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' -X DELETE \
-            -H "Authorization: Bearer ${GD_TOKEN}" \
-            "https://www.googleapis.com/drive/v3/files/${SOURCE_REF}")"
-          echo "Google Drive cleanup finished (HTTP ${HTTP_CODE})"
+        run: node scripts/source-stage.mjs cleanup
 
       - name: Notify binaries.cc webhook (success / failed)
         if: always()
         env:
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
-          UPLOADED_JSON: ${{ runner.temp }}/binariescc-out/uploaded.json
           HF_UPLOADED_JSON: ${{ runner.temp }}/binariescc-out/hf-uploaded.json
+          SF_UPLOADED_JSON: ${{ runner.temp }}/binariescc-out/sf-uploaded.json
           DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
           REPACK_OUTCOME: ${{ steps.repack.outcome }}
-          UPLOAD_SF_OUTCOME: ${{ steps.upload_sf.outcome }}
-          UPLOAD_VK_OUTCOME: ${{ steps.upload_vk.outcome }}
           UPLOAD_HF_OUTCOME: ${{ steps.upload_hf.outcome }}
+          UPLOAD_SF_OUTCOME: ${{ steps.upload_sf.outcome }}
         run: |
           set -euo pipefail
-          if [[ "$UPLOAD_SF_OUTCOME" == "success" || "$UPLOAD_VK_OUTCOME" == "success" || "$UPLOAD_HF_OUTCOME" == "success" ]]; then
+          if [[ "$UPLOAD_HF_OUTCOME" == "success" || "$UPLOAD_SF_OUTCOME" == "success" ]]; then
             export BUILD_STATUS="success"
             export ERROR_MESSAGE=""
           else
@@ -356,7 +289,7 @@ jobs:
             elif [[ "$REPACK_OUTCOME" != "success" ]]; then
               export ERROR_MESSAGE="Repack failed (${REPACK_OUTCOME})"
             else
-              export ERROR_MESSAGE="Artifact upload failed (sf=${UPLOAD_SF_OUTCOME}, vk=${UPLOAD_VK_OUTCOME}, hf=${UPLOAD_HF_OUTCOME})"
+              export ERROR_MESSAGE="Artifact upload failed (hf=${UPLOAD_HF_OUTCOME}, sf=${UPLOAD_SF_OUTCOME})"
             fi
           fi
           node scripts/notify-webhook.mjs
