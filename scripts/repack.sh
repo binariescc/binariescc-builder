@@ -22,6 +22,7 @@ set -euo pipefail
 : "${ARCH:=x86_64}"
 : "${LICENSE:=MIT}"
 : "${DESCRIPTION:=${NAME} for Linux}"
+: "${TAGLINE:=}"
 : "${SOURCE_FILE:?SOURCE_FILE is required}"
 : "${OUT_DIR:?OUT_DIR is required}"
 : "${BIN_PATH:=}"
@@ -513,13 +514,25 @@ if [[ -n "$HOOK_POSTREMOVE" ]]; then
   RPM_SCRIPTS_JSON="$(jq --arg p "$HOOK_RPM_POSTREMOVE" '. + {postremove: $p}' <<<"$RPM_SCRIPTS_JSON")"
 fi
 
+# Build a short single-line summary (<= 160 chars) for Arch/Alpine .PKGINFO and RPM Summary.
+# libalpm reads local DB lines with a 512-byte fgets() buffer, so long multi-line pkgdesc
+# strings corrupt `/var/lib/pacman/local/*/desc` with `unknown key '...'` warnings.
+RAW_SUMMARY="${TAGLINE:-${DESCRIPTION}}"
+PKG_SUMMARY="$(printf '%s' "$RAW_SUMMARY" | tr '\r\n' '  ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' | cut -c1-160)"
+: "${PKG_SUMMARY:=${NAME} for Linux}"
+DEB_RPM_DESC="${PKG_SUMMARY}"
+CLEAN_FULL_DESC="$(printf '%s' "$DESCRIPTION" | tr '\r' ' ' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+if [[ -n "$CLEAN_FULL_DESC" && "$CLEAN_FULL_DESC" != "$PKG_SUMMARY" ]]; then
+  DEB_RPM_DESC="${PKG_SUMMARY}"$'\n'"${CLEAN_FULL_DESC}"
+fi
+
 # Stage signing keys for nFPM RPM (OpenPGP Ed25519) and APK (RSA-4096) signatures
-RPM_EXTRA_JSON="{}"
+RPM_EXTRA_JSON="$(jq -n --arg s "$PKG_SUMMARY" '{summary: $s}')"
 if [[ -n "${GPG_PRIVATE_KEY:-}" ]]; then
   RPM_GPG_KEY_FILE="$WORK_DIR/rpm-signing-key.asc"
   printf '%s\n' "$GPG_PRIVATE_KEY" > "$RPM_GPG_KEY_FILE"
   chmod 600 "$RPM_GPG_KEY_FILE"
-  RPM_EXTRA_JSON="$(jq -n --arg k "$RPM_GPG_KEY_FILE" '{signature: {key_file: $k}}')"
+  RPM_EXTRA_JSON="$(jq --arg k "$RPM_GPG_KEY_FILE" '. + {signature: {key_file: $k}}' <<<"$RPM_EXTRA_JSON")"
 fi
 if [[ -n "${APK_SIGNING_KEY_PEM:-}" ]]; then
   APK_RSA_KEY_FILE="$WORK_DIR/apk-signing-key.rsa"
@@ -529,6 +542,7 @@ if [[ -n "${APK_SIGNING_KEY_PEM:-}" ]]; then
     '. + {signature: {key_file: $k, key_name: $n}}' <<<"$APK_EXTRA_JSON")"
 fi
 
+NFPM_FULL_DESC_CONFIG="$WORK_DIR/nfpm-full-desc.yaml"
 jq -n \
   --arg name "$SLUG" \
   --arg arch "$NFPM_ARCH" \
@@ -536,7 +550,7 @@ jq -n \
   --arg release "$PKGREL" \
   --arg packager "$PACKAGER_ID" \
   --arg license "$LICENSE" \
-  --arg description "$DESCRIPTION" \
+  --arg description "$PKG_SUMMARY" \
   --arg homepage "$HOMEPAGE" \
   --argjson contents "$CONTENTS_JSON" \
   --argjson arch_deps "$ARCH_DEPS_JSON" \
@@ -573,6 +587,9 @@ jq -n \
   + (if ($scripts | length) > 0 then {scripts: $scripts} else {} end)
   + (if ($rpm_extra | length) > 0 then {rpm: $rpm_extra} else {} end)
   + (if ($apk_extra | length) > 0 then {apk: $apk_extra} else {} end)' > "$NFPM_CONFIG"
+
+# DEB and RPM support rich multi-line descriptions while Arch/APK require a short single-line pkgdesc
+jq --arg desc "$DEB_RPM_DESC" '.description = $desc' "$NFPM_CONFIG" > "$NFPM_FULL_DESC_CONFIG"
 
 echo "Generated nFPM config (pkgrel=${PKGREL}, depends: ${ARCH_DEPS[*]:-none})"
 nfpm package --config "$NFPM_CONFIG" --packager archlinux --target "$ARCH_OUT"
@@ -647,11 +664,13 @@ if [[ "${BUILD_ALL_FORMATS:-0}" == "1" ]]; then
   for PACKAGER in deb rpm apk; do
     if [[ "$PACKAGER" == "apk" ]]; then
       TARGET="$OUT_DIR/${SLUG}-${ARCH_PKGVER}-r${PKGREL}-${PKG_ARCH}.apk"
+      PACKAGER_CFG="$NFPM_CONFIG"
     else
       TARGET="$OUT_DIR/${SLUG}-${ARCH_PKGVER}-${PKGREL}-${PKG_ARCH}.${PACKAGER}"
+      PACKAGER_CFG="$NFPM_FULL_DESC_CONFIG"
     fi
     echo "Building ${PACKAGER} package -> $(basename "$TARGET")"
-    if nfpm package --config "$NFPM_CONFIG" --packager "$PACKAGER" --target "$TARGET"; then
+    if nfpm package --config "$PACKAGER_CFG" --packager "$PACKAGER" --target "$TARGET"; then
       EXTRA_NFPM_FILES+=("${PACKAGER}:${TARGET}")
     else
       echo "WARNING: nfpm failed for packager ${PACKAGER}; skipping" >&2

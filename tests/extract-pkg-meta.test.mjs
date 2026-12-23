@@ -77,7 +77,11 @@ test('repack.sh produces signed arch, deb, rpm, apk with per-distro hooks and va
       PKGREL: '1',
       ARCH: 'x86_64',
       LICENSE: 'MIT',
-      DESCRIPTION: 'Demo native package',
+      TAGLINE: 'Fast native demo package',
+      DESCRIPTION:
+        'Long multi-line description that exceeds the 512-byte libalpm fgets line buffer. '.repeat(
+          15
+        ),
       SOURCE_FILE: srcTarball,
       OUT_DIR: outDir,
       BUILD_ALL_FORMATS: '1',
@@ -104,6 +108,12 @@ test('repack.sh produces signed arch, deb, rpm, apk with per-distro hooks and va
       .trim()
       .split('\n');
     assert.equal(archList[0], '.PKGINFO');
+    const archPkginfo = execFileSync('tar', ['-I', 'zstd -d', '-xOf', archArt.path, '.PKGINFO'], {
+      encoding: 'utf8',
+    });
+    const pkgdescLine = archPkginfo.split('\n').find((l) => l.startsWith('pkgdesc = ')) || '';
+    assert.equal(pkgdescLine, 'pkgdesc = Fast native demo package');
+    assert.ok(Buffer.byteLength(pkgdescLine, 'utf8') < 256, 'Arch pkgdesc must stay well under libalpm 512B buffer');
     const archInstall = execFileSync('tar', ['-I', 'zstd -d', '-xOf', archArt.path, '.INSTALL'], {
       encoding: 'utf8',
     });
